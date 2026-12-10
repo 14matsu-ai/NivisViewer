@@ -6,6 +6,7 @@ from time import monotonic
 from PIL import Image
 from PySide6.QtCore import QObject, QCoreApplication, QThread, QTimer
 from .browser_model import BrowserItemKind
+from .supported_formats import PNG_EXTENSIONS
 from .viewer_memory_policy import read_physical_memory_snapshot
 
 MIB = 1024 * 1024
@@ -48,8 +49,9 @@ class BrowserGenerationBudget:
         # not invoke them before a scratch reservation exists. Use explicit
         # conventional header parsers; everything else gets the unknown cost.
         header_format = {
-            '.jpg': 'JPEG', '.jpeg': 'JPEG', '.png': 'PNG', '.bmp': 'BMP',
+            '.jpg': 'JPEG', '.jpeg': 'JPEG', '.bmp': 'BMP',
             '.gif': 'GIF', '.tif': 'TIFF', '.tiff': 'TIFF',
+            **dict.fromkeys(PNG_EXTENSIONS, 'PNG'),
         }.get(item.path.suffix.lower()) if item.kind == BrowserItemKind.IMAGE else None
         if header_format is not None:
             try:

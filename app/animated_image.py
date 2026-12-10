@@ -32,12 +32,13 @@ from PIL import Image, ImageOps
 from PySide6.QtGui import QImage
 
 from .image_adjustments import apply_image_adjustments
+from .supported_formats import PNG_EXTENSIONS
 from .thumbnail_render import pil_to_qimage
 
 
 _LOG = logging.getLogger("nivisviewer.animation")
 
-ANIMATED_SUFFIXES = frozenset({".gif", ".webp", ".png", ".apng"})
+ANIMATED_SUFFIXES = PNG_EXTENSIONS | {".gif", ".webp"}
 DELAY_MINIMUM_SECONDS = 1.0 / 150.0
 DELAY_DEFAULT_SECONDS = 0.1
 DEFAULT_RETAINED_FRAME_LIMIT_MIB = 256
@@ -141,16 +142,23 @@ def _png_delays_ms(data: bytes) -> list[int] | None:
         length = int.from_bytes(data[offset:offset + 4], "big")
         chunk = data[offset + 4:offset + 8]
         payload = offset + 8
+        end = payload + length + 4  # CRC
+        if end > len(data):
+            return None
         if chunk == b"acTL":
+            if animated or length != 8:
+                return None
             animated = True
-        elif chunk == b"fcTL" and payload + 26 <= len(data):
+        elif chunk == b"fcTL":
+            if not animated or length != 26:
+                return None
             numerator = int.from_bytes(data[payload + 20:payload + 22], "big")
             denominator = int.from_bytes(data[payload + 22:payload + 24], "big") or 100
             delays.append(round(numerator * 1000 / denominator))
         elif chunk == b"IEND":
-            break
-        offset = payload + length + 4
-    return delays if animated and delays else None
+            return delays or None
+        offset = end
+    return None
 
 
 def read_animation_delays_ms(data: bytes, suffix: str) -> list[int] | None:
@@ -161,7 +169,7 @@ def read_animation_delays_ms(data: bytes, suffix: str) -> list[int] | None:
             return _gif_delays_ms(data)
         if suffix == ".webp":
             return _webp_delays_ms(data)
-        if suffix in (".png", ".apng"):
+        if suffix in PNG_EXTENSIONS:
             return _png_delays_ms(data)
     except Exception:
         return None
@@ -398,6 +406,8 @@ class AnimatedImage:
         Used to pre-render magnified copies of all frames.  An undecodable
         frame repeats the previous one; ``cancelled`` (an Event) stops early.
         """
+        if cancelled is not None and cancelled.is_set():
+            return
         previous: QImage | None = None
         with io.BytesIO(self._data) as stream, Image.open(stream) as decoder:
             orientation = decoder.getexif().get(0x0112, 1)
@@ -450,23 +460,26 @@ def create_animated_image(
     """Build an animation if ``data`` holds two or more frames, else None."""
     if not data or len(data) > MAX_ANIMATION_PAYLOAD_BYTES:
         return None
-    if suffix.casefold() not in ANIMATED_SUFFIXES:
+    suffix = suffix.casefold()
+    if suffix not in ANIMATED_SUFFIXES:
         return None
+    is_png = suffix in PNG_EXTENSIONS
     try:
         with io.BytesIO(data) as stream, Image.open(stream) as image:
             frame_count = int(getattr(image, "n_frames", 1))
+            frame_offset = int(is_png and bool(image.info.get("default_image")))
     except Exception:
         return None
     if frame_count < 2:
         return None
     raw = read_animation_delays_ms(data, suffix) or []
-    frame_offset = 0
-    if suffix.casefold() in (".png", ".apng") and 2 <= len(raw) < frame_count:
-        # Pillow exposes an APNG default image that is not part of the
-        # animation as frame 0; play only the animation frames.
-        frame_offset = frame_count - len(raw)
-        frame_count = len(raw)
-    if len(raw) < frame_count:
+    if is_png:
+        # Pillow includes the optional default image in n_frames. Require
+        # a real frame-control chunk for every animation frame.
+        frame_count -= frame_offset
+        if frame_count < 2 or len(raw) != frame_count:
+            return None
+    elif len(raw) < frame_count:
         raw = raw + [0] * (frame_count - len(raw))
     delays = tuple(normalize_delay_seconds(delay) for delay in raw[:frame_count])
     try:

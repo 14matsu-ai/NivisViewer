@@ -39,6 +39,7 @@ from .supported_formats import (
     EXTERNAL_ARCHIVE_EXTENSIONS,
     ENABLED_IMAGE_EXTENSIONS as IMAGE_EXTENSIONS,
     PDF_EXTENSIONS,
+    PNG_EXTENSIONS,
     PSD_EXTENSIONS,
     XCF_EXTENSIONS,
     ZIP_ARCHIVE_EXTENSIONS,
@@ -65,7 +66,7 @@ JpegMaximumSize = tuple[int | None, int | None]
 _PILLOW_FORMAT_BY_SUFFIX = {
     ".jpg": "JPEG",
     ".jpeg": "JPEG",
-    ".png": "PNG",
+    **dict.fromkeys(PNG_EXTENSIONS, "PNG"),
     ".webp": "WEBP",
     ".avif": "AVIF",
     ".bmp": "BMP",
@@ -288,7 +289,7 @@ def _probe_animation_from_header(
 ) -> bool | None:
     """Detect PNG/WebP animation without decoding or reading the payload."""
 
-    if suffix == ".png":
+    if suffix in PNG_EXTENSIONS:
         if not data.startswith(b"\x89PNG\r\n\x1a\n"):
             return None
         offset = 8
@@ -1895,7 +1896,7 @@ class ZipImageSource(ImageSource):
             return False
         if Path(image_id).suffix.casefold() in CREATIVE_PROJECT_EXTENSIONS:
             return False
-        if Path(image_id).suffix.casefold() not in {".png", ".webp"}:
+        if Path(image_id).suffix.casefold() not in PNG_EXTENSIONS | {".webp"}:
             return None
         with self._lock:
             if image_id in self._animation_cache:

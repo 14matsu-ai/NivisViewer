@@ -56,6 +56,7 @@ from .raster_warmup_planner import (
     WarmupStopReason,
 )
 from .thumbnail_render import pil_to_qimage
+from .supported_formats import PNG_EXTENSIONS
 from .viewer_render import (
     ResamplingPolicy,
     ViewerRenderKey,
@@ -73,7 +74,7 @@ from .vector_image_decoder import VECTOR_SUFFIXES, RENDERER_VERSION, target_size
 
 _DEFAULT_CACHE_BYTES = 256 * 1024 * 1024
 _JPEG_SUFFIXES = frozenset({".jpg", ".jpeg", ".jpe"})
-_PILLOW_PREVIEW_RESIZE_SUFFIXES = frozenset({".png", ".webp"})
+_PILLOW_PREVIEW_RESIZE_SUFFIXES = PNG_EXTENSIONS | {".webp"}
 _FIT_PREVIEW_MODES = frozenset(
     {"fit_window", "fit_no_upscale", "fit_width", "fit_height"}
 )

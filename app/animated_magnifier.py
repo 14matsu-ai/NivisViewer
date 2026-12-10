@@ -10,10 +10,11 @@ user enabled it and the estimate fits the animation frame memory limit.
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 import logging
 from threading import Event, Lock
+from weakref import ref
 
 from PySide6.QtGui import QImage
 
@@ -29,6 +30,14 @@ DEFAULT_MEMORY_LIMIT_MIB = 2048
 MIN_MEMORY_LIMIT_MIB = 256
 MAX_MEMORY_LIMIT_MIB = 16384
 MEMORY_LIMIT_BYTES = DEFAULT_MEMORY_LIMIT_MIB * 1024 * 1024
+
+
+def _run_job(job_ref) -> None:
+    # A cancelled executor entry can remain in the queue until the worker
+    # wakes. It must not retain the discarded job or its compressed payload.
+    job = job_ref()
+    if job is not None:
+        job._run()
 
 
 def set_memory_limit_mib(mib: int) -> None:
@@ -64,6 +73,7 @@ class AnimatedMagnifierJob:
         self._lock = Lock()
         self._frames: tuple[QImage, ...] | None = None
         self._finished = False
+        self._future: Future | None = None
 
     @property
     def finished(self) -> bool:
@@ -76,16 +86,22 @@ class AnimatedMagnifierJob:
             return self._frames
 
     def start(self) -> None:
-        try:
-            _EXECUTOR.submit(self._run)
-        except RuntimeError:
-            with self._lock:
+        with self._lock:
+            if self._finished or self._future is not None:
+                return
+            try:
+                self._future = _EXECUTOR.submit(_run_job, ref(self))
+            except RuntimeError:
                 self._finished = True
 
     def cancel(self) -> None:
-        self._cancelled.set()
         with self._lock:
+            self._cancelled.set()
             self._frames = None
+            future = self._future
+            self._finished = True
+        if future is not None:
+            future.cancel()
 
     def frame_at(self, now: float) -> QImage | None:
         frames = self.frames
@@ -98,6 +114,8 @@ class AnimatedMagnifierJob:
         rendered: list[QImage] = []
         dpr = max(1.0, self.key.device_pixel_ratio_milli / 1000.0)
         try:
+            if self._cancelled.is_set():
+                return
             for frame in self.animation.iter_frames(self._cancelled):
                 if self._cancelled.is_set():
                     return
@@ -106,10 +124,8 @@ class AnimatedMagnifierJob:
                 )
                 image.setDevicePixelRatio(dpr)
                 rendered.append(image)
-            if self._cancelled.is_set():
-                return
-            if len(rendered) == self.animation.frame_count:
-                with self._lock:
+            with self._lock:
+                if not self._cancelled.is_set() and len(rendered) == self.animation.frame_count:
                     self._frames = tuple(rendered)
         except Exception:
             _LOG.exception("Animated magnifier preparation failed")

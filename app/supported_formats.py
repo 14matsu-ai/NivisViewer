@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 VECTOR_IMAGE_EXTENSIONS = frozenset({".svg", ".ai"})
+PNG_EXTENSIONS = frozenset({".png", ".apng"})
 
 PSD_EXTENSIONS = frozenset({".psd", ".psb"})
 KRA_EXTENSIONS = frozenset({".kra"})
@@ -15,7 +16,6 @@ IMAGE_EXTENSIONS = frozenset(
     {
         ".jpg",
         ".jpeg",
-        ".png",
         ".webp",
         ".avif",
         ".jxl",
@@ -32,7 +32,7 @@ IMAGE_EXTENSIONS = frozenset(
         ".xcf",
         ".svg",
         ".ai",
-    }
+    } | PNG_EXTENSIONS
 )
 ZIP_ARCHIVE_EXTENSIONS = frozenset({".zip", ".cbz"})
 EXTERNAL_ARCHIVE_EXTENSIONS = frozenset({".rar", ".cbr", ".7z", ".cb7"})

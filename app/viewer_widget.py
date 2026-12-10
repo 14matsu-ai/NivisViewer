@@ -54,6 +54,7 @@ from .viewer_render import (
     normalize_upscale_algorithm,
     resampling_policy_for_legacy_mode,
 )
+from .animated_display import AnimatedDisplaySlot, DISPLAY_FRAME_CACHE_BYTES
 from . import animated_magnifier
 from .animated_magnifier import AnimatedMagnifierJob, fits_frame_memory_limit, magnified_frames_bytes
 if TYPE_CHECKING:
@@ -412,6 +413,7 @@ class ViewerWidget(QWidget):
         self._animation_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._animation_timer.timeout.connect(self.update)
         self._visible_animations: dict[int, AnimatedImage] = {}
+        self._animation_display_slots: dict[int, AnimatedDisplaySlot] = {}
         # Optional (default off): magnified copies of every animation frame.
         self.magnifier_animation_enabled = False
         self._magnifier_animation_deadline: float | None = None
@@ -761,8 +763,19 @@ class ViewerWidget(QWidget):
         self.magnifier_animation_enabled = enabled
         if not enabled:
             self._cancel_magnifier_animations()
-        elif self.magnifier_active or self.magnifier_selecting:
-            self._request_magnifier_render(allow_pdf_request=False)
+        else:
+            self.refresh_magnifier_animation()
+        self.update()
+
+    def refresh_magnifier_animation(self) -> None:
+        if not self.magnifier_animation_enabled:
+            return
+        for image in self._images:
+            key = self._magnifier_spread_keys.get(image.image_id)
+            if key is None and image.image_id == self._magnifier_source_image_id:
+                key = self._magnifier_key
+            if key is not None and image.qimage is not None:
+                self._ensure_magnifier_animation(image, key)
         self.update()
 
     def _cancel_magnifier_animations(self) -> None:
@@ -778,23 +791,37 @@ class ViewerWidget(QWidget):
     ) -> None:
         animation = image.animation if image.error is None else None
         current = self._magnifier_animation_jobs.get(image.image_id)
-        if current is not None and current.key == key and current.animation is animation:
+        needed = (
+            magnified_frames_bytes(key, animation)
+            if self.magnifier_animation_enabled and animation is not None
+            else 0
+        )
+        if (
+            current is not None
+            and current.key == key
+            and current.animation is animation
+            and 0 < needed <= animated_magnifier.MEMORY_LIMIT_BYTES
+        ):
             return
         if current is not None:
             current.cancel()
             self._magnifier_animation_jobs.pop(image.image_id, None)
-        self._magnifier_animation_skipped.pop(image.image_id, None)
-        if not self.magnifier_animation_enabled or animation is None:
+        if not needed or animation is None:
+            self._magnifier_animation_skipped.pop(image.image_id, None)
             return
-        if not fits_frame_memory_limit(key, animation):
+        if needed > animated_magnifier.MEMORY_LIMIT_BYTES:
             # Over the limit the magnifier keeps the static first frame and
             # says so, so a stopped animation is not mistaken for a bug.
             mib = 1024 * 1024
-            self._magnifier_animation_skipped[image.image_id] = (
-                -(-magnified_frames_bytes(key, animation) // mib),
+            notice = (
+                -(-needed // mib),
                 animated_magnifier.MEMORY_LIMIT_BYTES // mib,
             )
+            if self._magnifier_animation_skipped.get(image.image_id) != notice:
+                fits_frame_memory_limit(key, animation)
+                self._magnifier_animation_skipped[image.image_id] = notice
             return
+        self._magnifier_animation_skipped.pop(image.image_id, None)
         job = AnimatedMagnifierJob(animation, key)
         self._magnifier_animation_jobs[image.image_id] = job
         job.start()
@@ -1357,6 +1384,7 @@ class ViewerWidget(QWidget):
         if not self._images:
             self._animation_timer.stop()
             self._visible_animations.clear()
+            self._retain_animation_display_slots(set())
             painter.setPen(QColor("#777777"))
             surface = self._presentation_surface
             if surface.mode is PresentationSurfaceMode.EMPTY:
@@ -1381,15 +1409,17 @@ class ViewerWidget(QWidget):
         now = monotonic()
         visible_animations: dict[int, AnimatedImage] = {}
         animation_deadline: float | None = None
-        for image, rect in zip(self._images, layout.rects):
+        animated_slots: set[int] = set()
+        for slot, (image, rect) in enumerate(zip(self._images, layout.rects)):
             animation = image.animation if image.error is None else None
             if animation is not None:
                 if id(animation) not in self._visible_animations:
                     # ZipPla restarts an animation when its page appears.
                     animation.start(now)
                 visible_animations[id(animation)] = animation
+                animated_slots.add(slot)
                 drawn, exact = self._draw_animation_frame(
-                    painter, image, animation, rect, now,
+                    painter, image, animation, rect, now, slot,
                 )
                 if drawn:
                     deadline = (
@@ -1447,6 +1477,8 @@ class ViewerWidget(QWidget):
                     # cannot wait forever for a pixmap that will never exist.
                     painted_image_ids.append(image.image_id)
         self._visible_animations = visible_animations
+        if self._animation_display_slots:
+            self._retain_animation_display_slots(animated_slots)
         self._magnifier_animation_deadline = None
         self._draw_magnifier(painter, now)
         if self._magnifier_animation_deadline is not None:
@@ -1481,39 +1513,31 @@ class ViewerWidget(QWidget):
         animation: AnimatedImage,
         rect: QRect,
         now: float,
+        slot: int,
     ) -> tuple[bool, bool]:
-        """Draw the current frame scaled at paint time (ZipPla VirtualBitmapEx).
-
-        Returns (drawn, exact).  When nothing was drawn the caller paints the
-        prepared first-frame pixmap instead; ``exact`` is False while the
-        wanted frame is still decoding in the background.
-        """
-        frame, exact = animation.frame_for_paint(animation.current_index(now))
-        if frame is None or frame.isNull():
+        """Draw a prepared frame, or let the caller paint the poster."""
+        key = self._render_key_for_source(
+            image, rect, id(animation), max_pixels=DISPLAY_FRAME_CACHE_BYTES // 4,
+        )
+        display = self._animation_display_slots.get(slot)
+        if display is None:
+            display = AnimatedDisplaySlot()
+            self._animation_display_slots[slot] = display
+        frame, exact = display.frame_for_paint(animation, key, now)
+        if frame is None:
             return False, exact
-        if image.split_range is not None:
-            x, y, width, height = image.split_range
-            source = QRectF(x, y, width, height)
+        natural = frame.deviceIndependentSize()
+        if abs(natural.width() - rect.width()) <= 0.51 and abs(natural.height() - rect.height()) <= 0.51:
+            painter.drawImage(rect.topLeft(), frame)
         else:
-            source = QRectF(frame.rect())
-        rotation = 0 if image.pre_rotated else self.rotation_angle % 360
-        painter.save()
-        try:
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-            if rotation:
-                center = QRectF(rect).center()
-                painter.translate(center)
-                painter.rotate(rotation)
-                width, height = float(rect.width()), float(rect.height())
-                if rotation in (90, 270):
-                    width, height = height, width
-                target = QRectF(-width / 2.0, -height / 2.0, width, height)
-            else:
-                target = QRectF(rect)
-            painter.drawImage(target, frame, source)
-        finally:
-            painter.restore()
+            # The same safety fallback as the static viewer for a bounded
+            # monolithic artifact at extreme zoom.
+            painter.drawImage(rect, frame)
         return True, exact
+
+    def _retain_animation_display_slots(self, visible: set[int]) -> None:
+        for slot in self._animation_display_slots.keys() - visible:
+            self._animation_display_slots.pop(slot).clear()
 
     def resizeEvent(self, event: QResizeEvent) -> None:  # type: ignore[override]
         if event.size() != event.oldSize():
@@ -2012,25 +2036,40 @@ class ViewerWidget(QWidget):
             )
         ):
             return None
+        return self._render_key_for_source(image, target_rect, int(image.qimage.cacheKey()))
+
+    def _render_key_for_source(
+        self,
+        image: ViewerImage,
+        target_rect: QRect,
+        source_cache_key: int,
+        *,
+        max_pixels: int | None = None,
+    ) -> ViewerRenderKey:
         dpr = max(1.0, float(self.devicePixelRatioF()))
         rotation = 0 if image.pre_rotated else self.rotation_angle
         target_width = max(1, round(target_rect.width() * dpr))
         target_height = max(1, round(target_rect.height() * dpr))
         target_pixels = target_width * target_height
-        if (
-            self.fit_mode == "manual_zoom"
-            and target_pixels > _MAX_EXACT_RENDER_PIXELS
-        ):
+        animation_limit = max_pixels is not None
+        if max_pixels is None and self.fit_mode == "manual_zoom":
+            max_pixels = _MAX_EXACT_RENDER_PIXELS
+        if max_pixels is not None and target_pixels > max_pixels:
             # Match the book runtime's temporary safety valve until manual
             # zoom becomes tiled.  Ordinary fit/actual-size rendering stays
             # exact; only a pathological monolithic artifact is bounded.
-            scale = (_MAX_EXACT_RENDER_PIXELS / target_pixels) ** 0.5
+            scale = (max_pixels / target_pixels) ** 0.5
             target_width = max(1, round(target_width * scale))
             target_height = max(1, round(target_height * scale))
+            if animation_limit and target_width * target_height > max_pixels:
+                if target_width >= target_height:
+                    target_width = max_pixels // target_height
+                else:
+                    target_height = max_pixels // target_width
         source_sized = False
         return ViewerRenderKey(
             image_id=image.image_id,
-            source_cache_key=int(image.qimage.cacheKey()),
+            source_cache_key=source_cache_key,
             target_width=target_width,
             target_height=target_height,
             mode=self.resampling_mode,
@@ -3018,6 +3057,7 @@ class ViewerWidget(QWidget):
                     self._last_rendered_by_image.pop(key.image_id, None)
 
     def _invalidate_render_requests(self, *, clear_cache: bool) -> None:
+        self._retain_animation_display_slots(set())
         self._render_generation += 1
         self._pending_display = None
         self._display_request_generation += 1
@@ -3051,6 +3091,7 @@ class ViewerWidget(QWidget):
 
     def shutdown_rendering(self, msecs: int = 5000) -> bool:
         self._resize_render_timer.stop()
+        self._animation_timer.stop()
         self.cancel_magnifier()
         self._magnifier_artifact_cache.clear()
         self._invalidate_render_requests(clear_cache=True)
@@ -3372,6 +3413,7 @@ class ViewerWidget(QWidget):
                 else None
             ),
         )
+        self._ensure_magnifier_animation(image, key)
         if (
             key == self._magnifier_key
             and (
@@ -3387,7 +3429,6 @@ class ViewerWidget(QWidget):
             if self._try_take_render_task(task):
                 self._discard_render_task(task)
         self._magnifier_key = key
-        self._ensure_magnifier_animation(image, key)
         cached = self._magnifier_artifact_cache.get(key)
         if cached is not None:
             self._magnifier_artifact_cache.move_to_end(key)

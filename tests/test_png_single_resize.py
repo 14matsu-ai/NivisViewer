@@ -78,7 +78,8 @@ def test_animated_png_keeps_detached_first_frame(tmp_path):
 @pytest.mark.parametrize("dpr", [1.0, 1.25, 1.5, 2.5])
 @pytest.mark.parametrize("spread", [False, True])
 @pytest.mark.parametrize("mode", ["RGB", "RGBA"])
-def test_png_source_is_final_size_after_one_resample(tmp_path, qapp, monkeypatch, dpr, spread, mode):
+@pytest.mark.parametrize("suffix", [".png", ".apng"])
+def test_png_source_is_final_size_after_one_resample(tmp_path, qapp, monkeypatch, dpr, spread, mode, suffix):
     archive = tmp_path / "book.cbz"
     size = (801, 1203)
     with Image.new(mode, size, (30, 70, 150, 160) if mode == "RGBA" else (30, 70, 150)) as image:
@@ -88,11 +89,11 @@ def test_png_source_is_final_size_after_one_resample(tmp_path, qapp, monkeypatch
         image.save(payload, "PNG")
     count = 2 if spread else 1
     with zipfile.ZipFile(archive, "w") as output:
-        for i in range(count): output.writestr(f"{i}.png", payload.getvalue())
+        for i in range(count): output.writestr(f"{i}{suffix}", payload.getvalue())
     source = ZipImageSource(archive)
     runtime = raster.ZipRasterBookRuntime(source, 1)
     unit = raster.ZipRasterDisplayUnit(0, tuple(
-        raster.ZipRasterPage(i, f"{i}.png", size, False) for i in range(count)), not spread)
+        raster.ZipRasterPage(i, f"{i}{suffix}", size, False) for i in range(count)), not spread)
     spec = raster.ZipRasterRenderSpec((317, 231), device_pixel_ratio=dpr,
         decoder_maximum_size=(round(317*dpr), round(231*dpr)), decoder_layout_sized=True,
         downscale_algorithm="sharp", upscale_algorithm="lanczos")

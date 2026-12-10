@@ -1902,6 +1902,8 @@ class ViewerWindow(QMainWindow):
             self.viewer.set_magnifier_animation_enabled(
                 bool(changed["magnifier_animation_enabled"])
             )
+        if "magnifier_animation_memory_mib" in changed:
+            self.viewer.refresh_magnifier_animation()
         if "magnifier_allow_outside_image" in changed:
             self.viewer.set_magnifier_options(
                 allow_outside_image=bool(changed["magnifier_allow_outside_image"]),
