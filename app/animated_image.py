@@ -392,6 +392,26 @@ class AnimatedImage:
                 if stream is not None:
                     stream.close()
 
+    def iter_frames(self, cancelled=None):
+        """Yield every frame from a private decoder (playback is unaffected).
+
+        Used to pre-render magnified copies of all frames.  An undecodable
+        frame repeats the previous one; ``cancelled`` (an Event) stops early.
+        """
+        previous: QImage | None = None
+        with io.BytesIO(self._data) as stream, Image.open(stream) as decoder:
+            orientation = decoder.getexif().get(0x0112, 1)
+            for index in range(self.frame_count):
+                if cancelled is not None and cancelled.is_set():
+                    return
+                frame = self._decode_frame(decoder, index, orientation)
+                if frame is None:
+                    frame = previous
+                if frame is None:
+                    return
+                previous = frame
+                yield frame
+
     def _decode_frame(
         self,
         decoder: Image.Image,

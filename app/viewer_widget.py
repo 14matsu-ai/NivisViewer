@@ -54,6 +54,7 @@ from .viewer_render import (
     normalize_upscale_algorithm,
     resampling_policy_for_legacy_mode,
 )
+from .animated_magnifier import AnimatedMagnifierJob, fits_frame_memory_limit
 if TYPE_CHECKING:
     from .animated_image import AnimatedImage
 from .viewer_presentation_state import (
@@ -410,6 +411,10 @@ class ViewerWidget(QWidget):
         self._animation_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._animation_timer.timeout.connect(self.update)
         self._visible_animations: dict[int, AnimatedImage] = {}
+        # Optional (default off): magnified copies of every animation frame.
+        self.magnifier_animation_enabled = False
+        self._magnifier_animation_deadline: float | None = None
+        self._magnifier_animation_jobs: dict[str, AnimatedMagnifierJob] = {}
         self._resize_render_timer = QTimer(self)
         self._resize_render_timer.setSingleShot(True)
         self._resize_render_timer.setInterval(120)
@@ -746,7 +751,66 @@ class ViewerWidget(QWidget):
             self._request_magnifier_render()
         self.update()
 
+    def set_magnifier_animation_enabled(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if enabled == self.magnifier_animation_enabled:
+            return
+        self.magnifier_animation_enabled = enabled
+        if not enabled:
+            self._cancel_magnifier_animations()
+        elif self.magnifier_active or self.magnifier_selecting:
+            self._request_magnifier_render(allow_pdf_request=False)
+        self.update()
+
+    def _cancel_magnifier_animations(self) -> None:
+        for job in self._magnifier_animation_jobs.values():
+            job.cancel()
+        self._magnifier_animation_jobs.clear()
+
+    def _ensure_magnifier_animation(
+        self,
+        image: ViewerImage,
+        key: ViewerRenderKey,
+    ) -> None:
+        animation = image.animation if image.error is None else None
+        current = self._magnifier_animation_jobs.get(image.image_id)
+        if current is not None and current.key == key and current.animation is animation:
+            return
+        if current is not None:
+            current.cancel()
+            self._magnifier_animation_jobs.pop(image.image_id, None)
+        if (
+            not self.magnifier_animation_enabled
+            or animation is None
+            or not fits_frame_memory_limit(key, animation)
+        ):
+            # Over the limit the magnifier keeps the static first frame.
+            return
+        job = AnimatedMagnifierJob(animation, key)
+        self._magnifier_animation_jobs[image.image_id] = job
+        job.start()
+        if not self._animation_timer.isActive():
+            self._animation_timer.start(50)
+
+    def _magnifier_animation_frame(
+        self,
+        image_id: str | None,
+        key: ViewerRenderKey | None,
+        now: float,
+    ) -> tuple[QImage | None, float | None]:
+        """Current magnified frame and the next repaint time, if animating."""
+        job = self._magnifier_animation_jobs.get(image_id) if image_id else None
+        if job is None or key is None or job.key != key:
+            return None, None
+        if not job.finished:
+            return None, now + 0.05
+        frame = job.frame_at(now)
+        if frame is None:
+            return None, None
+        return frame, job.animation.next_change(now)
+
     def cancel_magnifier(self) -> bool:
+        self._cancel_magnifier_animations()
         self._pdf_loupe_fallbacks.clear()
         self._pdf_loupe_requests.clear()
         self._pdf_loupe_ready.clear()
@@ -1374,12 +1438,19 @@ class ViewerWidget(QWidget):
                     # cannot wait forever for a pixmap that will never exist.
                     painted_image_ids.append(image.image_id)
         self._visible_animations = visible_animations
+        self._magnifier_animation_deadline = None
+        self._draw_magnifier(painter, now)
+        if self._magnifier_animation_deadline is not None:
+            animation_deadline = (
+                self._magnifier_animation_deadline
+                if animation_deadline is None
+                else min(animation_deadline, self._magnifier_animation_deadline)
+            )
         if animation_deadline is None:
             self._animation_timer.stop()
         else:
             delay = max(_ANIMATION_MIN_REPAINT_SECONDS, animation_deadline - now)
             self._animation_timer.start(max(1, round(delay * 1000)))
-        self._draw_magnifier(painter)
         self._draw_gesture_trail(painter)
         if painted_image_ids and self._content_paint_ack_pending:
             painted_ids = tuple(painted_image_ids)
@@ -3307,6 +3378,7 @@ class ViewerWidget(QWidget):
             if self._try_take_render_task(task):
                 self._discard_render_task(task)
         self._magnifier_key = key
+        self._ensure_magnifier_animation(image, key)
         cached = self._magnifier_artifact_cache.get(key)
         if cached is not None:
             self._magnifier_artifact_cache.move_to_end(key)
@@ -3376,6 +3448,8 @@ class ViewerWidget(QWidget):
                 upscale_algorithm=self.magnifier_upscale_algorithm if self._use_explicit_resampling_policy else None,
             )
             self._magnifier_spread_keys[image_id] = key
+            if not fallback:
+                self._ensure_magnifier_animation(image, key)
             cached = self._magnifier_artifact_cache.get(key)
             if cached is not None:
                 self._magnifier_spread_pixmaps[image_id] = cached
@@ -3453,7 +3527,16 @@ class ViewerWidget(QWidget):
         self._magnifier_waiting_for_pdf = False
         self._request_magnifier_render(allow_pdf_request=False)
 
-    def _draw_magnifier(self, painter: QPainter) -> None:
+    def _merge_magnifier_deadline(self, deadline: float | None) -> None:
+        if deadline is None:
+            return
+        current = self._magnifier_animation_deadline
+        self._magnifier_animation_deadline = (
+            deadline if current is None else min(current, deadline)
+        )
+
+    def _draw_magnifier(self, painter: QPainter, now: float | None = None) -> None:
+        now = monotonic() if now is None else now
         if self.magnifier_active and self._pdf_loupe_fallbacks:
             self._draw_pdf_loupe(painter)
             return
@@ -3468,16 +3551,30 @@ class ViewerWidget(QWidget):
                 if pixmap is not None:
                     # Artifacts are already enlarged by the worker. Pointer
                     # movement only translates them; no decode/resize request.
-                    painter.drawPixmap(QPointF(
+                    origin = QPointF(
                         (rect.x() - crop.x()) * zoom,
                         (rect.y() - crop.y()) * zoom,
-                    ), pixmap)
+                    )
+                    frame, deadline = self._magnifier_animation_frame(
+                        image_id, self._magnifier_spread_keys.get(image_id), now,
+                    )
+                    self._merge_magnifier_deadline(deadline)
+                    if frame is not None:
+                        painter.drawImage(origin, frame)
+                    else:
+                        painter.drawPixmap(origin, pixmap)
             return
         if self.magnifier_active and self._magnifier_pixmap is not None:
             normalized = self._magnifier_source_normalized
             if normalized is None:
                 return
-            self._draw_single_magnifier_page(painter, self._magnifier_pixmap, normalized)
+            frame, deadline = self._magnifier_animation_frame(
+                self._magnifier_source_image_id, self._magnifier_key, now,
+            )
+            self._merge_magnifier_deadline(deadline)
+            self._draw_single_magnifier_page(
+                painter, frame if frame is not None else self._magnifier_pixmap, normalized,
+            )
             return
         if self.magnifier_selecting and self._magnifier_selection_rect is not None:
             painter.fillRect(
@@ -3490,7 +3587,7 @@ class ViewerWidget(QWidget):
             painter.drawRect(self._magnifier_selection_rect.adjusted(0, 0, -1, -1))
 
     def _draw_single_magnifier_page(
-        self, painter: QPainter, pixmap: QPixmap, normalized: QRectF,
+        self, painter: QPainter, pixmap: QPixmap | QImage, normalized: QRectF,
     ) -> None:
         painter.fillRect(self.rect(), self.background_color)
         # Clip both source and destination together: clipping only the source
@@ -3508,7 +3605,10 @@ class ViewerWidget(QWidget):
             visible.x() * pixmap.width(), visible.y() * pixmap.height(),
             visible.width() * pixmap.width(), visible.height() * pixmap.height(),
         )
-        painter.drawPixmap(target, pixmap, source)
+        if isinstance(pixmap, QImage):
+            painter.drawImage(target, pixmap, source)
+        else:
+            painter.drawPixmap(target, pixmap, source)
 
     def _request_pdf_loupe_artifacts(self) -> None:
         dpr = max(1.0, self.devicePixelRatioF())

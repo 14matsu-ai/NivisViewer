@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from PySide6.QtCore import QPoint
+
 import io
 from pathlib import Path
 from time import monotonic
@@ -345,3 +347,165 @@ def test_frame_memory_limit_setting(tmp_path: Path, qapp, monkeypatch):
     assert AnimatedImage(b"x", (0.1,) * 10, (1000, 1000)).retain_all_frames
     animated.set_retained_frame_limit_mib(1)  # clamped to the 16 MiB minimum
     assert animated.RETAINED_FRAME_LIMIT_BYTES == 16 * 1024 * 1024
+
+
+def _magnifier_widget(qapp, animation, monkeypatch, clock):
+    from PySide6.QtGui import QImage
+
+    monkeypatch.setattr(viewer_widget_module, "monotonic", lambda: clock[0])
+    first = _wait_frame(animation, 0)
+    widget = ViewerWidget()
+    widget.resize(200, 150)
+    widget.show()
+    QTest.qWaitForWindowExposed(widget)
+    qapp.processEvents()
+    widget.set_direct_display_mode(True)
+    widget.commit_display_ready_frame(
+        DisplaySpread(0, (PageSlot("anim", 0),), True),
+        (ViewerImage(0, "anim", QPixmap.fromImage(first), (40, 30),
+                     qimage=QImage(first), display_prepared=True, animation=animation),),
+        object(),
+    )
+    widget.grab()
+    return widget
+
+
+def test_magnifier_animation_is_off_by_default(qapp, monkeypatch):
+    from app.config_manager import ConfigManager
+
+    assert ConfigManager.DEFAULTS["magnifier_animation_enabled"] is False
+    clock = [500.0]
+    animation = create_animated_image(_encode("GIF", durations=(100, 100, 100)), ".gif", (40, 30))
+    widget = _magnifier_widget(qapp, animation, monkeypatch, clock)
+    try:
+        assert widget.toggle_magnifier(widget.rect().center())
+        assert widget.wait_for_rendering()
+        qapp.processEvents()
+        assert widget.magnifier_active
+        assert not widget._magnifier_animation_jobs
+    finally:
+        widget.close()
+        animation.close()
+
+
+def test_magnifier_plays_prerendered_frames_when_enabled(qapp, monkeypatch):
+    clock = [500.0]
+    animation = create_animated_image(_encode("GIF", durations=(100, 100, 100)), ".gif", (40, 30))
+    widget = _magnifier_widget(qapp, animation, monkeypatch, clock)
+    widget.set_magnifier_animation_enabled(True)
+
+    def center_color():
+        image = widget.grab().toImage()
+        color = image.pixelColor(image.width() // 2, image.height() // 2)
+        return color.red(), color.green(), color.blue()
+
+    def close_to(actual, expected):
+        return all(abs(a - b) <= 12 for a, b in zip(actual, expected))
+
+    try:
+        assert widget.toggle_magnifier(widget.rect().center())
+        assert widget.wait_for_rendering()
+        qapp.processEvents()
+        assert widget.magnifier_active
+        job = widget._magnifier_animation_jobs["anim"]
+        deadline = monotonic() + 5
+        while not job.finished and monotonic() < deadline:
+            QTest.qWait(5)
+        assert job.finished and job.frames is not None and len(job.frames) == 3
+        # Every frame was magnified with the magnifier artifact geometry.
+        assert all(frame.width() == job.frames[0].width() for frame in job.frames)
+        assert job.frames[0].width() > 40
+        start = clock[0]
+        seen = []
+        for offset in (0.05, 0.15, 0.25, 0.35):
+            clock[0] = start + offset
+            seen.append(center_color())
+        index_now = animation.current_index(start + 0.05)
+        expected = [COLORS[(index_now + i) % 3] for i in range(4)]
+        assert all(close_to(a, b) for a, b in zip(seen, expected)), (seen, expected)
+        assert widget.cancel_magnifier()
+        assert not widget._magnifier_animation_jobs
+    finally:
+        widget.close()
+        animation.close()
+
+
+def test_magnifier_animation_respects_frame_memory_limit(qapp, monkeypatch):
+    clock = [500.0]
+    animation = create_animated_image(_encode("GIF", durations=(100, 100, 100)), ".gif", (40, 30))
+    widget = _magnifier_widget(qapp, animation, monkeypatch, clock)
+    widget.set_magnifier_animation_enabled(True)
+    monkeypatch.setattr(animated, "RETAINED_FRAME_LIMIT_BYTES", 1)
+    try:
+        assert widget.toggle_magnifier(widget.rect().center())
+        assert widget.wait_for_rendering()
+        qapp.processEvents()
+        assert widget.magnifier_active
+        assert not widget._magnifier_animation_jobs  # stays on the first frame
+    finally:
+        widget.close()
+        animation.close()
+
+
+def test_spread_magnifier_prepares_animated_page(qapp, monkeypatch):
+    from PySide6.QtGui import QImage
+
+    clock = [500.0]
+    monkeypatch.setattr(viewer_widget_module, "monotonic", lambda: clock[0])
+    animation = create_animated_image(_encode("GIF", durations=(100, 100, 100)), ".gif", (40, 30))
+    first = _wait_frame(animation, 0)
+    still = QImage(40, 30, QImage.Format.Format_RGB32)
+    still.fill(Qt.GlobalColor.white)
+    widget = ViewerWidget()
+    widget.resize(300, 150)
+    widget.show()
+    QTest.qWaitForWindowExposed(widget)
+    widget.set_direct_display_mode(True)
+    widget.set_magnifier_animation_enabled(True)
+    widget.commit_display_ready_frame(
+        DisplaySpread(0, (PageSlot("anim", 0), PageSlot("still", 1)), False),
+        (
+            ViewerImage(0, "anim", QPixmap.fromImage(first), (40, 30), qimage=QImage(first),
+                        display_prepared=True, animation=animation),
+            ViewerImage(1, "still", QPixmap.fromImage(still), (40, 30), qimage=QImage(still),
+                        display_prepared=True),
+        ),
+        object(),
+    )
+    widget.grab()
+    try:
+        point = next(
+            (QPoint(x, 75) for x in (75, 225, 100, 200) if widget.toggle_magnifier(QPoint(x, 75))),
+            None,
+        )
+        assert point is not None
+        assert widget.wait_for_rendering()
+        qapp.processEvents()
+        if widget._magnifier_spread_layout:
+            assert set(widget._magnifier_animation_jobs) == {"anim"}
+            job = widget._magnifier_animation_jobs["anim"]
+            assert job.key == widget._magnifier_spread_keys["anim"]
+        else:
+            assert "anim" in widget._magnifier_animation_jobs or "still" == widget._magnifier_source_image_id
+        widget.grab()
+    finally:
+        widget.close()
+        animation.close()
+
+
+def test_magnifier_animation_setting_round_trip(tmp_path: Path, qapp):
+    from app.config_manager import ConfigManager
+    from app.settings_dialog import SettingsDialog
+
+    config = ConfigManager(tmp_path / "config.json")
+    config.load()
+    dialog = SettingsDialog(config)
+    try:
+        box = dialog.magnifier_animation_checkbox
+        assert not box.isChecked()
+        assert "ZipPlaFork" in box.toolTip()
+        box.setChecked(True)
+        dialog.apply_settings()
+        assert config.get("magnifier_animation_enabled") is True
+    finally:
+        dialog.close()

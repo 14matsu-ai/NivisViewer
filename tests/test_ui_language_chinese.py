@@ -26,7 +26,7 @@ from app.translations_zh import (
 _TECHNICAL_WORDS = {
     "Dropbox", "GitHub",
     "GIMP", "XCF", "CLIP", "PSD", "SVG", "Illustrator", "RRGGBB",
-    "NivisViewer", "ZipPla", "Viewer", "Browser", "Windows", "Shell", "FFmpeg", "WinRAR", "ZIP", "Zip",
+    "NivisViewer", "ZipPlaFork", "ZipPla", "Viewer", "Browser", "Windows", "Shell", "FFmpeg", "WinRAR", "ZIP", "Zip",
     "RAM", "DB", "UTF-8", "JSON",
     "PDF", "RAR", "CBZ", "JPEG", "WebP", "PNG", "GIF", "CPU", "Qt", "Python", "HDD", "SSD",
     "MiB", "Ctrl", "Shift", "Alt", "Left", "Right", "Wheel", "Enter", "PageDown", "PageUp", "Esc", "S", "RGB",
