@@ -48,6 +48,7 @@ NivisViewer 的名稱源自拉丁語中表示「雪」的 *nix, nivis*。\
 - 7z / CB7（使用受支援的 WinRAR 命令列設定或使用者環境中的 7-Zip）
 - PDF（使用 pypdfium2 v5／PDFium）
 - 圖片：JPEG、PNG、WebP、AVIF、JPEG XL（JXL）、BMP、GIF、TIFF、ICO、PSD、PSB、KRA、ORA、CLIP、XCF、AI、SVG
+  - 動畫 GIF／WebP／PNG（APNG）可在 Viewer 中播放（含跨頁與旋轉；放大鏡與 Browser 縮圖顯示第一格）
 
 支援 AI（PDF 相容檔案的第一頁）與靜態 SVG，在 Browser、Viewer 與壓縮檔中將每個檔案視為一張圖片，放大時按所需尺寸重新繪製。兩者預設啟用，可在「設定 → 壓縮檔 → AI / SVG 圖像」中分別關閉（重新啟動後生效）。工具提示與「？」說明限制及 AI 重新儲存方式。不支援 SVG 外部參照、動畫與部分效果、非 PDF 相容 AI、EPS、AIT、SVGZ。字型與效果可能與原應用程式不同。
 

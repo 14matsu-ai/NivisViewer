@@ -4557,6 +4557,7 @@ class ViewerWindow(QMainWindow):
                     display_prepared=(page.pixmap is not None),
                     source_is_preview=page.source_is_preview,
                     is_vector=Path(page.logical_image_id).suffix.casefold() in {".svg", ".ai"},
+                    animation=page.animation if page.error is None else None,
                 )
             )
         for slot in self._display_unit.slots:

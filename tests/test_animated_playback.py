@@ -1,0 +1,327 @@
+from __future__ import annotations
+
+import io
+from pathlib import Path
+from time import monotonic
+
+from PIL import Image
+import pytest
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QPixmap
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
+from app import animated_image as animated
+from app.animated_image import (
+    AnimatedImage,
+    create_animated_image,
+    normalize_delay_seconds,
+    read_animation_delays_ms,
+)
+from app.folder_raster_book_runtime import FolderRasterBookRuntime
+from app.image_source import FolderImageSource, ZipImageSource
+from app.page_model import DisplaySpread, PageSlot
+from app.raster_book_runtime import RasterFrame, RasterRenderSpec
+from app import viewer_widget as viewer_widget_module
+from app.viewer_widget import ViewerImage, ViewerWidget
+from tests.test_folder_raster_book_runtime import _request, _unit, _wait_until
+
+COLORS = ((220, 20, 20), (20, 200, 20), (20, 20, 220))
+
+
+def _frames(mode: str = "RGB", size=(40, 30)):
+    return [Image.new(mode, size, color + ((255,) if mode == "RGBA" else ())) for color in COLORS]
+
+
+def _encode(fmt: str, durations=(50, 120, 0), **kwargs) -> bytes:
+    frames = _frames("RGB" if fmt == "GIF" else "RGBA")
+    buffer = io.BytesIO()
+    frames[0].save(buffer, fmt, save_all=True, append_images=frames[1:],
+                   duration=list(durations), loop=0, **kwargs)
+    return buffer.getvalue()
+
+
+def _wait_frame(animation: AnimatedImage, index: int, timeout: float = 5.0):
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        frame, exact = animation.frame_for_paint(index)
+        if exact and frame is not None:
+            return frame
+        QTest.qWait(5)
+    raise AssertionError(f"frame {index} was not decoded")
+
+
+def _dominant(frame) -> tuple[int, int, int]:
+    color = frame.pixelColor(frame.width() // 2, frame.height() // 2)
+    return color.red(), color.green(), color.blue()
+
+
+@pytest.mark.parametrize(("fmt", "suffix", "kwargs"), [
+    ("GIF", ".gif", {}), ("WEBP", ".webp", {"lossless": True}), ("PNG", ".png", {}),
+])
+def test_header_delays_match_container(fmt, suffix, kwargs):
+    assert read_animation_delays_ms(_encode(fmt, **kwargs), suffix) == [50, 120, 0]
+
+
+def test_static_images_are_not_animations():
+    buffer = io.BytesIO()
+    Image.new("RGB", (10, 10)).save(buffer, "PNG")
+    assert read_animation_delays_ms(buffer.getvalue(), ".png") is None
+    assert create_animated_image(buffer.getvalue(), ".png", (10, 10)) is None
+    assert create_animated_image(b"not an image", ".gif", (10, 10)) is None
+
+
+def test_zippla_delay_rule():
+    # ZipPla: below 1/150 s becomes 0.1 s; 10 ms GIF delays are kept.
+    assert normalize_delay_seconds(0) == pytest.approx(0.1)
+    assert normalize_delay_seconds(5) == pytest.approx(0.1)
+    assert normalize_delay_seconds(10) == pytest.approx(0.01)
+    assert normalize_delay_seconds(120) == pytest.approx(0.12)
+
+
+def test_timeline_follows_elapsed_time_modulo_period():
+    clock = [100.0]
+    animation = AnimatedImage(b"x", (0.05, 0.12, 0.1), (4, 4), clock=lambda: clock[0])
+    assert animation.current_index() == 0  # not started
+    animation.start(100.0)
+    assert animation.period == pytest.approx(0.27)
+    assert [animation.current_index(100.0 + t) for t in (0, 0.049, 0.051, 0.169, 0.171, 0.269, 0.271)] == [
+        0, 0, 1, 1, 2, 2, 0]
+    assert animation.next_change(100.01) == pytest.approx(100.05)
+    assert animation.next_change(100.2) == pytest.approx(100.27)
+
+
+@pytest.mark.parametrize(("fmt", "suffix", "kwargs"), [
+    ("GIF", ".gif", {}), ("WEBP", ".webp", {"lossless": True}), ("PNG", ".png", {}),
+])
+def test_frames_decode_lazily_in_background(qapp, fmt, suffix, kwargs):
+    animation = create_animated_image(_encode(fmt, **kwargs), suffix, (40, 30))
+    assert animation is not None and animation.frame_count == 3
+    assert animation.decoded_frame_count == 0
+    try:
+        for index, color in enumerate(COLORS):
+            frame = _wait_frame(animation, index)
+            assert (frame.width(), frame.height()) == (40, 30)
+            assert all(abs(a - b) <= 8 for a, b in zip(_dominant(frame), color))
+        assert animation.retain_all_frames
+        assert animation.decoded_frame_count == 3
+        animation.release_frames()
+        assert animation.decoded_frame_count == 0
+    finally:
+        animation.close()
+
+
+def test_apng_default_image_outside_animation_is_skipped(qapp):
+    frames = _frames("RGBA")
+    buffer = io.BytesIO()
+    frames[0].save(buffer, "PNG", save_all=True, append_images=frames[1:],
+                   duration=[70, 80], default_image=True)
+    animation = create_animated_image(buffer.getvalue(), ".png", (40, 30))
+    assert animation is not None
+    assert animation.delays == pytest.approx((0.07, 0.08))
+    try:
+        assert all(abs(a - b) <= 8 for a, b in zip(_dominant(_wait_frame(animation, 0)), COLORS[1]))
+    finally:
+        animation.close()
+
+
+def test_large_animation_streams_a_bounded_window(qapp, monkeypatch):
+    monkeypatch.setattr(animated, "STREAMING_LOOKAHEAD_FRAMES", 1)
+    frames = [Image.new("RGB", (40, 30), (i * 20, 0, 0)) for i in range(10)]
+    buffer = io.BytesIO()
+    frames[0].save(buffer, "GIF", save_all=True, append_images=frames[1:], duration=50, loop=0)
+    animation = AnimatedImage(
+        buffer.getvalue(), (0.05,) * 10, (40, 30), retained_frame_limit_bytes=1,
+    )
+    try:
+        assert not animation.retain_all_frames
+        for index in (0, 4, 8, 2):  # includes a wrap that re-decodes from the start
+            _wait_frame(animation, index)
+            assert animation.decoded_frame_count <= 4
+    finally:
+        animation.close()
+
+
+def test_folder_runtime_attaches_animation_to_published_frame(tmp_path: Path, qapp):
+    folder = tmp_path / "book"
+    folder.mkdir()
+    (folder / "0.gif").write_bytes(_encode("GIF"))
+    (folder / "1.webp").write_bytes(_encode("WEBP", lossless=True))
+    Image.new("RGB", (40, 30), (1, 2, 3)).save(folder / "2.png")
+    source = FolderImageSource(folder)
+    runtime = FolderRasterBookRuntime(source, 1)
+    frames: list[RasterFrame] = []
+    runtime.frameReady.connect(frames.append)
+    try:
+        for request_id, index in enumerate((0, 1, 2), start=1):
+            current = _unit(source, index)
+            assert runtime.request(_request(request_id, current, current,
+                                            spec=RasterRenderSpec((320, 240))))
+            _wait_until(qapp, lambda rid=request_id: bool(frames) and frames[-1].request_id == rid)
+            page = frames[-1].pages[0]
+            assert page.error is None and page.pixmap is not None
+            if index < 2:
+                assert page.animation is not None and page.animation.frame_count == 3
+                # ZipPla-style accounting: the source entry carries every frame.
+                assert runtime.decoded_source_bytes >= page.animation.retained_bytes_estimate
+            else:
+                assert page.animation is None
+    finally:
+        assert runtime.shutdown(wait_msecs=3000)
+
+
+def test_zip_source_reads_animation_payload(tmp_path: Path):
+    import zipfile
+    payload = _encode("GIF")
+    archive = tmp_path / "book.zip"
+    with zipfile.ZipFile(archive, "w") as handle:
+        handle.writestr("a.gif", payload)
+    source = ZipImageSource(archive)
+    try:
+        assert source.read_animation_payload("a.gif") == payload
+    finally:
+        source.close()
+
+
+def test_widget_plays_animation_and_restarts_when_page_reappears(qapp: QApplication, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(viewer_widget_module, "monotonic", lambda: clock[0])
+    animation = create_animated_image(_encode("GIF", durations=(100, 100, 100)), ".gif", (40, 30))
+    assert animation is not None
+    for index in range(3):
+        _wait_frame(animation, index)
+    widget = ViewerWidget()
+    widget.resize(200, 150)
+    widget.set_direct_display_mode(True)
+    poster = QPixmap(40, 30)
+    poster.fill(Qt.GlobalColor.black)
+    spread = DisplaySpread(0, (PageSlot("anim", 0),), True)
+
+    def commit():
+        widget.commit_display_ready_frame(
+            spread,
+            (ViewerImage(0, "anim", poster, (40, 30), animation=animation),),
+            object(),
+        )
+
+    def center_color():
+        image = widget.grab().toImage()
+        color = image.pixelColor(image.width() // 2, image.height() // 2)
+        return color.red(), color.green(), color.blue()
+
+    def close_to(actual, expected):
+        return all(abs(a - b) <= 12 for a, b in zip(actual, expected))
+
+    try:
+        commit()
+        assert close_to(center_color(), COLORS[0])
+        assert widget._animation_timer.isActive()
+        clock[0] += 0.15
+        assert close_to(center_color(), COLORS[1])
+        clock[0] += 0.1
+        assert close_to(center_color(), COLORS[2])
+        clock[0] += 0.1  # wraps after the 0.3 s period
+        assert close_to(center_color(), COLORS[0])
+        clock[0] += 0.15
+        assert close_to(center_color(), COLORS[1])
+
+        # Leaving the page stops scheduling; returning restarts from frame 0.
+        other = QPixmap(40, 30)
+        other.fill(Qt.GlobalColor.white)
+        widget.commit_display_ready_frame(
+            DisplaySpread(1, (PageSlot("static", 1),), True),
+            (ViewerImage(1, "static", other, (40, 30)),),
+            object(),
+        )
+        widget.grab()
+        assert not widget._animation_timer.isActive()
+        commit()
+        assert close_to(center_color(), COLORS[0])
+
+        # Rotation is applied at paint time.
+        widget.set_rotation_angle(90)
+        clock[0] += 0.15
+        assert close_to(center_color(), COLORS[1])
+    finally:
+        widget.close()
+        animation.close()
+
+
+def test_source_store_counts_and_releases_animation_with_its_page(qapp):
+    from PySide6.QtGui import QImage
+    from app.zip_raster_book_runtime import _CachedSource, _SourceKey, _ZipRasterSourceStore
+
+    class StubAnimation:
+        retained_bytes_estimate = 1000
+        released = 0
+
+        def release_frames(self):
+            self.released += 1
+
+    animation = StubAnimation()
+    image = QImage(10, 10, QImage.Format.Format_RGBA8888)
+    key = _SourceKey(1, 1, "a.gif", (1.0, 1.0, 1.0), (10, 10), True)
+    store = _ZipRasterSourceStore()
+    store.put(_CachedSource(key, 0, image, (10, 10), False, animation=animation))
+    assert store.byte_size == image.sizeInBytes() + 1000
+    # Replacing the same page with the same animation keeps its frames.
+    store.put(_CachedSource(key, 0, QImage(image), (10, 10), False, animation=animation))
+    assert animation.released == 0
+    assert store.byte_size == image.sizeInBytes() + 1000
+    store.clear()
+    assert animation.released == 1
+    assert store.byte_size == 0
+
+
+def test_undecodable_frame_keeps_previous_frame_without_retrying(qapp, monkeypatch):
+    animation = create_animated_image(_encode("GIF"), ".gif", (40, 30))
+    assert animation is not None
+    original = AnimatedImage._decode_frame
+    calls = []
+
+    def flaky(self, decoder, index, orientation):
+        calls.append(index)
+        if index == 1:
+            self._failed_frames.add(1)
+            return None
+        return original(self, decoder, index, orientation)
+
+    monkeypatch.setattr(AnimatedImage, "_decode_frame", flaky)
+    try:
+        first = _wait_frame(animation, 0)
+        second = _wait_frame(animation, 1)  # substituted by the previous frame
+        assert _dominant(second) == _dominant(first)
+        before = len(calls)
+        for _ in range(5):
+            assert animation.frame_for_paint(1)[1]
+        QTest.qWait(30)
+        assert len(calls) == before
+    finally:
+        animation.close()
+
+
+@pytest.mark.parametrize("name", ["anim.gif", "anim.webp"])
+def test_opened_animation_plays_in_viewer_window(tmp_path: Path, qapp, name):
+    from tests.test_application_controller import close_controller, make_controller, wait_until
+
+    folder = tmp_path / "book"
+    folder.mkdir()
+    fmt = "GIF" if name.endswith(".gif") else "WEBP"
+    (folder / name).write_bytes(_encode(fmt, durations=(60, 60, 60),
+                                        **({} if fmt == "GIF" else {"lossless": True})))
+    controller = make_controller(tmp_path, qapp)
+    try:
+        viewer = controller.open_path(folder / name)
+        assert wait_until(
+            qapp,
+            lambda: bool(viewer.viewer._images)
+            and viewer.viewer._images[0].animation is not None,
+            timeout=5,
+        )
+        animation = viewer.viewer._images[0].animation
+        viewer.viewer.resize(300, 200)
+        viewer.viewer.grab()
+        assert animation.started
+        assert wait_until(qapp, lambda: animation.decoded_frame_count >= 2, timeout=5)
+    finally:
+        close_controller(controller, qapp)

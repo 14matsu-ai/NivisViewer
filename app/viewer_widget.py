@@ -35,6 +35,7 @@ from PySide6.QtGui import (
     QWheelEvent,
 )
 from PySide6.QtWidgets import QWidget
+from typing import TYPE_CHECKING
 
 from .image_work_coordinator import ImageWorkCoordinator, ImageWorkPriority
 from .mouse_gesture import MouseGestureRecognizer
@@ -53,6 +54,8 @@ from .viewer_render import (
     normalize_upscale_algorithm,
     resampling_policy_for_legacy_mode,
 )
+if TYPE_CHECKING:
+    from .animated_image import AnimatedImage
 from .viewer_presentation_state import (
     PresentationSurface,
     PresentationSurfaceMode,
@@ -81,6 +84,15 @@ class ViewerImage:
     display_prepared: bool = False
     source_is_preview: bool = False
     is_vector: bool = False
+    # Animated GIF/WebP/PNG playback source; ``pixmap`` stays the prepared
+    # first frame used before frames are decoded and for the magnifier.
+    animation: AnimatedImage | None = None
+
+
+# Never repaint an animation faster than this, even for 1/150 s frames.
+_ANIMATION_MIN_REPAINT_SECONDS = 1.0 / 150.0
+# Re-check soon when the wanted frame is still decoding in the background.
+_ANIMATION_DECODE_POLL_SECONDS = 0.016
 
 
 @dataclass(frozen=True)
@@ -393,6 +405,11 @@ class ViewerWidget(QWidget):
         ] = {}
         self._prepared_unit_priorities: dict[PreparedDisplayUnitKey, int] = {}
         self._protected_prepared_units: set[PreparedDisplayUnitKey] = set()
+        self._animation_timer = QTimer(self)
+        self._animation_timer.setSingleShot(True)
+        self._animation_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._animation_timer.timeout.connect(self.update)
+        self._visible_animations: dict[int, AnimatedImage] = {}
         self._resize_render_timer = QTimer(self)
         self._resize_render_timer.setSingleShot(True)
         self._resize_render_timer.setInterval(120)
@@ -1194,6 +1211,8 @@ class ViewerWidget(QWidget):
         return ViewerImage(page_index=page_index, image_id=image_id, pixmap=None, original_size=None, error=error)
 
     def clear(self) -> None:
+        self._animation_timer.stop()
+        self._visible_animations.clear()
         self.cancel_magnifier()
         self._invalidate_render_requests(clear_cache=True)
         self._direct_current_frame_serial = 0
@@ -1263,6 +1282,8 @@ class ViewerWidget(QWidget):
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
         if not self._images:
+            self._animation_timer.stop()
+            self._visible_animations.clear()
             painter.setPen(QColor("#777777"))
             surface = self._presentation_surface
             if surface.mode is PresentationSurfaceMode.EMPTY:
@@ -1284,7 +1305,47 @@ class ViewerWidget(QWidget):
         self._last_draw_layout = []
         self._last_image_layout = []
         painted_image_ids: list[str] = []
+        now = monotonic()
+        visible_animations: dict[int, AnimatedImage] = {}
+        animation_deadline: float | None = None
         for image, rect in zip(self._images, layout.rects):
+            animation = image.animation if image.error is None else None
+            if animation is not None:
+                if id(animation) not in self._visible_animations:
+                    # ZipPla restarts an animation when its page appears.
+                    animation.start(now)
+                visible_animations[id(animation)] = animation
+                drawn, exact = self._draw_animation_frame(
+                    painter, image, animation, rect, now,
+                )
+                if drawn:
+                    deadline = (
+                        animation.next_change(now)
+                        if exact
+                        else now + _ANIMATION_DECODE_POLL_SECONDS
+                    )
+                    animation_deadline = (
+                        deadline
+                        if animation_deadline is None
+                        else min(animation_deadline, deadline)
+                    )
+                    fallback = image.pixmap
+                    if fallback is not None:
+                        self._last_draw_layout.append((rect, fallback))
+                        self._last_image_layout.append((rect, image, fallback))
+                    painted_image_ids.append(image.image_id)
+                    continue
+                # No decoded frame yet: paint the prepared first frame below.
+                deadline = (
+                    animation.next_change(now)
+                    if exact
+                    else now + _ANIMATION_DECODE_POLL_SECONDS
+                )
+                animation_deadline = (
+                    deadline
+                    if animation_deadline is None
+                    else min(animation_deadline, deadline)
+                )
             pixmap = self._pixmap_for_paint(image, rect)
             if pixmap is not None:
                 natural_size = pixmap.deviceIndependentSize()
@@ -1312,6 +1373,12 @@ class ViewerWidget(QWidget):
                     # Report it so after-paint scheduling and Browser gating
                     # cannot wait forever for a pixmap that will never exist.
                     painted_image_ids.append(image.image_id)
+        self._visible_animations = visible_animations
+        if animation_deadline is None:
+            self._animation_timer.stop()
+        else:
+            delay = max(_ANIMATION_MIN_REPAINT_SECONDS, animation_deadline - now)
+            self._animation_timer.start(max(1, round(delay * 1000)))
         self._draw_magnifier(painter)
         self._draw_gesture_trail(painter)
         if painted_image_ids and self._content_paint_ack_pending:
@@ -1326,6 +1393,47 @@ class ViewerWidget(QWidget):
                     self._direct_current_frame_serial,
                     painted_ids,
                 )
+
+    def _draw_animation_frame(
+        self,
+        painter: QPainter,
+        image: ViewerImage,
+        animation: AnimatedImage,
+        rect: QRect,
+        now: float,
+    ) -> tuple[bool, bool]:
+        """Draw the current frame scaled at paint time (ZipPla VirtualBitmapEx).
+
+        Returns (drawn, exact).  When nothing was drawn the caller paints the
+        prepared first-frame pixmap instead; ``exact`` is False while the
+        wanted frame is still decoding in the background.
+        """
+        frame, exact = animation.frame_for_paint(animation.current_index(now))
+        if frame is None or frame.isNull():
+            return False, exact
+        if image.split_range is not None:
+            x, y, width, height = image.split_range
+            source = QRectF(x, y, width, height)
+        else:
+            source = QRectF(frame.rect())
+        rotation = 0 if image.pre_rotated else self.rotation_angle % 360
+        painter.save()
+        try:
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            if rotation:
+                center = QRectF(rect).center()
+                painter.translate(center)
+                painter.rotate(rotation)
+                width, height = float(rect.width()), float(rect.height())
+                if rotation in (90, 270):
+                    width, height = height, width
+                target = QRectF(-width / 2.0, -height / 2.0, width, height)
+            else:
+                target = QRectF(rect)
+            painter.drawImage(target, frame, source)
+        finally:
+            painter.restore()
+        return True, exact
 
     def resizeEvent(self, event: QResizeEvent) -> None:  # type: ignore[override]
         if event.size() != event.oldSize():

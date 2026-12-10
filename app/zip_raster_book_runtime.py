@@ -33,6 +33,7 @@ from PIL import Image, ImageEnhance
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QImage, QPixmap
 
+from .animated_image import ANIMATED_SUFFIXES, AnimatedImage, create_animated_image
 from .archive_backend import ArchiveErrorCode
 from .gimp_xcf_backend import gimp_cancellation
 from .freeze_diagnostics import trace_gui_phase
@@ -736,6 +737,8 @@ class ZipRasterFramePage:
     error: str | None = None
     split_range: tuple[int, int, int, int] | None = None
     source_is_preview: bool = False
+    # Attached from the source cache at publication, like ``source_qimage``.
+    animation: AnimatedImage | None = None
 
 
 @dataclass(frozen=True)
@@ -807,6 +810,16 @@ class _CachedSource:
     qimage: QImage
     original_size: tuple[int, int]
     source_is_preview: bool
+    # ZipPlaFork keeps an animated page's frames in the same page lifetime as
+    # its source bitmap and counts width x height x bpp x frames.
+    animation: AnimatedImage | None = None
+
+    @property
+    def byte_size(self) -> int:
+        size = self.qimage.sizeInBytes()
+        if self.animation is not None:
+            size += self.animation.retained_bytes_estimate
+        return size
 
     def matches_resampling(self, render_spec: ZipRasterRenderSpec) -> bool:
         # JPEG decoder tiers and full sources have no display filter baked in.
@@ -825,6 +838,7 @@ class _DecodedPage:
     source_is_preview: bool
     error: str | None = None
     source_key: _SourceKey | None = None
+    animation: AnimatedImage | None = None
 
 
 @dataclass(frozen=True)
@@ -840,6 +854,7 @@ class _RenderedPage:
     source_is_preview: bool
     source_key: _SourceKey | None
     source_original_size: tuple[int, int]
+    animation: AnimatedImage | None = None
 
 
 @dataclass(frozen=True)
@@ -991,7 +1006,14 @@ class _ZipRasterSourceStore:
         return tuple(source.page_index for source in self._sources.values())
 
     def clear(self) -> None:
+        animations = {
+            id(source.animation): source.animation
+            for source in self._sources.values()
+            if source.animation is not None
+        }
         self._sources.clear()
+        for animation in animations.values():
+            animation.release_frames()
         self.revision += 1
         self._sources_by_identity.clear()
         self._bytes.clear()
@@ -1200,7 +1222,7 @@ class _ZipRasterSourceStore:
         return tuple(
             (
                 key,
-                self._sources[key].qimage.sizeInBytes(),
+                self._sources[key].byte_size,
                 self._retention_rank(self._sources[key]),
             )
             for key in reversed(eviction_order)
@@ -1235,11 +1257,11 @@ class _ZipRasterSourceStore:
                     projected.pop(key, None)
             projected[source.key] = source
         original_bytes = sum(
-            self._sources[key].qimage.sizeInBytes()
+            self._sources[key].byte_size
             for key in original_keys
         )
         projected_bytes = sum(
-            source.qimage.sizeInBytes()
+            source.byte_size
             for projected in projected_groups.values()
             for source in projected.values()
         )
@@ -1264,7 +1286,7 @@ class _ZipRasterSourceStore:
             if source is None:
                 continue
             removed += 1
-            freed += source.qimage.sizeInBytes()
+            freed += source.byte_size
         self._eviction_order = None
         return removed, freed
 
@@ -1275,15 +1297,17 @@ class _ZipRasterSourceStore:
         return (key.image_id, key.adjustments)
 
     def _store(self, source: _CachedSource) -> None:
-        self._remove(source.key)
+        previous = self._remove(source.key, release_animation=False)
         self._sources[source.key] = source
+        if previous is not None:
+            self._release_unreferenced_animation(previous.animation)
         self.revision += 1
         group = self._sources_by_identity.setdefault(
             self._identity_for(source.key),
             OrderedDict(),
         )
         group[source.key] = None
-        self._bytes.add(source.qimage.sizeInBytes())
+        self._bytes.add(source.byte_size)
         self._eviction_order = None
 
     def _remove(
@@ -1291,12 +1315,15 @@ class _ZipRasterSourceStore:
         key: _SourceKey,
         *,
         invalidate_eviction_order: bool = True,
+        release_animation: bool = True,
     ) -> _CachedSource | None:
         source = self._sources.pop(key, None)
         if source is None:
             return None
         self.revision += 1
-        self._bytes.remove(source.qimage.sizeInBytes())
+        self._bytes.remove(source.byte_size)
+        if release_animation:
+            self._release_unreferenced_animation(source.animation)
         identity = self._identity_for(key)
         group = self._sources_by_identity.get(identity)
         if group is not None:
@@ -1306,6 +1333,19 @@ class _ZipRasterSourceStore:
         if invalidate_eviction_order:
             self._eviction_order = None
         return source
+
+    def _release_unreferenced_animation(
+        self,
+        animation: AnimatedImage | None,
+    ) -> None:
+        if animation is None or any(
+            other.animation is animation for other in self._sources.values()
+        ):
+            return
+        # Its accounted lifetime ended: drop decoded frames (ZipPla disposes
+        # the BitmapEx with the evicted page).  A frame shown again simply
+        # decodes lazily from the retained payload.
+        animation.release_frames()
 
     def _touch(self, key: _SourceKey) -> None:
         self._sources.move_to_end(key)
@@ -1327,7 +1367,7 @@ class _ZipRasterSourceStore:
         source = self._sources[key]
         return (
             key,
-            source.qimage.sizeInBytes(),
+            source.byte_size,
             self._retention_rank(source),
         )
 
@@ -2243,6 +2283,7 @@ class _ZipRasterUnitJob(QRunnable):
                     page.source_is_preview,
                     page.source_key,
                     page.original_size,
+                    animation=page.animation,
                 )
             )
         return tuple(rendered)
@@ -2265,7 +2306,9 @@ class _ZipRasterUnitJob(QRunnable):
                 cached.original_size,
                 cached.source_is_preview,
                 source_key=cached.key,
+                animation=cached.animation,
             )
+        source_reported_animation: bool | None = None
         try:
             qimage: QImage | None = None
             original_size: tuple[int, int] | None = None
@@ -2417,6 +2460,9 @@ class _ZipRasterUnitJob(QRunnable):
                 self.source_decode_started.set()
                 with gimp_cancellation(self.cancelled):
                     image = self.source.open_image(page.image_id)
+                source_reported_animation = bool(
+                    getattr(image, "_nivis_source_is_animated", False)
+                )
                 adjusted: Image.Image | None = None
                 try:
                     adjusted = self._apply_adjustments(image, spec.adjustments)
@@ -2486,12 +2532,19 @@ class _ZipRasterUnitJob(QRunnable):
                 RENDERER_VERSION if suffix in VECTOR_SUFFIXES else 0,
                 preview_resampling=preview_resampling,
             )
+            animation = None
+            if not source_is_preview and suffix in ANIMATED_SUFFIXES:
+                animation = self._animation_for_page(
+                    page, suffix, logical, spec.adjustments,
+                    source_reported_animation,
+                )
             return _DecodedPage(
                 page,
                 qimage,
                 logical,
                 source_is_preview,
                 source_key=source_key,
+                animation=animation,
             )
         except ImageSourceError as exc:
             if exc.code in {
@@ -2519,6 +2572,41 @@ class _ZipRasterUnitJob(QRunnable):
                 False,
                 str(exc) or exc.__class__.__name__,
             )
+
+    def _animation_for_page(
+        self,
+        page: ZipRasterPage,
+        suffix: str,
+        logical: tuple[int, int],
+        adjustments: tuple[float, float, float],
+        source_reported: bool | None,
+    ) -> AnimatedImage | None:
+        """Keep an animated page's payload for lazy frame playback.
+
+        Only a confirmed animation pays for a second payload read; a static
+        PNG/WebP/GIF is rejected from its header (cached by the source).
+        """
+        animated = page.is_animated
+        if animated is None:
+            animated = source_reported
+        if animated is None:
+            probe = getattr(self.source, "probe_image_is_animated", None)
+            if callable(probe):
+                try:
+                    animated = probe(page.image_id)
+                except Exception:
+                    animated = None
+        if animated is False or self.cancelled.is_set():
+            return None
+        try:
+            payload = self.source.read_animation_payload(page.image_id)
+        except Exception:
+            return None
+        if self.cancelled.is_set():
+            return None
+        return create_animated_image(
+            payload, suffix, logical, adjustments=adjustments,
+        )
 
     def _admit_unknown_prefetch_unit(self) -> bool:
         """Confirm geometry, then budget missing sources and the final frame.
@@ -5360,6 +5448,7 @@ class RasterBookRuntime(QObject):
                     QImage(rendered.source_qimage),
                     rendered.source_original_size,
                     rendered.source_is_preview,
+                    animation=rendered.animation,
                 )
             )
 
@@ -5607,6 +5696,9 @@ class RasterBookRuntime(QObject):
                         source.source_is_preview
                         if source is not None
                         else page.source_is_preview
+                    ),
+                    animation=(
+                        source.animation if source is not None else None
                     ),
                 )
             )

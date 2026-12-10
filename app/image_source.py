@@ -772,6 +772,14 @@ class ImageSource(ABC):
     def file_size(self, image_id: str) -> int | None:
         return None
 
+    def read_animation_payload(self, image_id: str) -> bytes | None:
+        """Return the compressed bytes of an animated image, or None.
+
+        The Viewer keeps this payload and decodes frames lazily (ZipPlaFork's
+        ``GifProvider`` keeps the GIF stream the same way).
+        """
+        return None
+
     def logical_size(self, image_id: str) -> tuple[int, int] | None:
         return None
 
@@ -1092,6 +1100,9 @@ class FolderImageSource(ImageSource):
     def index_for_path(self, path: str | Path) -> int:
         return self.index_for_identity(os.fspath(path))
 
+    def read_animation_payload(self, image_id: str) -> bytes | None:
+        return _folder_read_animation_payload(image_id)
+
     def open_image(self, image_id: str) -> Image.Image:
         if Path(image_id).suffix.casefold() in {'.svg', '.ai'}:
             return self._open_vector_image(image_id)
@@ -1376,6 +1387,13 @@ class FolderImageSource(ImageSource):
         return source
 
 
+def _folder_read_animation_payload(image_id: str) -> bytes | None:
+    try:
+        return _read_image_file_bytes(image_id)
+    except OSError:
+        return None
+
+
 class ZipImageSource(ImageSource):
     supports_scoped_cancellation = True
     load_sizes_lazily = True
@@ -1422,6 +1440,20 @@ class ZipImageSource(ImageSource):
             )
         )
         return list(self._listed_images)
+
+    def read_animation_payload(self, image_id: str) -> bytes | None:
+        cancelled = self._begin_request(image_id)
+        stream = None
+        try:
+            stream = self._read_entry_stream(image_id, cancelled)
+            self._raise_if_cancelled(cancelled)
+            return stream.getvalue()
+        except Exception:
+            return None
+        finally:
+            if stream is not None:
+                stream.close()
+            self._finish_request(image_id, cancelled)
 
     def open_image(self, image_id: str) -> Image.Image:
         if Path(image_id).suffix.casefold() in {'.svg', '.ai'}:
@@ -2359,6 +2391,12 @@ class SevenZipImageSource(ImageSource):
                     requests.discard(cancelled)
                     if not requests:
                         self._active_requests.pop(image_id, None)
+
+    def read_animation_payload(self, image_id: str) -> bytes | None:
+        try:
+            return self._read_payload(image_id)
+        except Exception:
+            return None
 
     def open_image(self, image_id: str) -> Image.Image:
         if Path(image_id).suffix.casefold() in {'.svg', '.ai'}:
