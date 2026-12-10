@@ -17,7 +17,6 @@ from threading import Event, Lock
 
 from PySide6.QtGui import QImage
 
-from . import animated_image
 from .animated_image import AnimatedImage
 from .viewer_render import ViewerRenderKey, render_qimage
 
@@ -26,12 +25,33 @@ _LOG = logging.getLogger("nivisviewer.animation")
 _EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nivis-animated-loupe")
 
 
+DEFAULT_MEMORY_LIMIT_MIB = 2048
+MIN_MEMORY_LIMIT_MIB = 256
+MAX_MEMORY_LIMIT_MIB = 16384
+MEMORY_LIMIT_BYTES = DEFAULT_MEMORY_LIMIT_MIB * 1024 * 1024
+
+
+def set_memory_limit_mib(mib: int) -> None:
+    """Per-image limit for pre-rendered magnifier frames (own setting)."""
+    global MEMORY_LIMIT_BYTES
+    mib = min(MAX_MEMORY_LIMIT_MIB, max(MIN_MEMORY_LIMIT_MIB, int(mib)))
+    MEMORY_LIMIT_BYTES = mib * 1024 * 1024
+
+
 def magnified_frames_bytes(key: ViewerRenderKey, animation: AnimatedImage) -> int:
     return max(1, key.target_width) * max(1, key.target_height) * 4 * animation.frame_count
 
 
 def fits_frame_memory_limit(key: ViewerRenderKey, animation: AnimatedImage) -> bool:
-    return magnified_frames_bytes(key, animation) <= animated_image.RETAINED_FRAME_LIMIT_BYTES
+    needed = magnified_frames_bytes(key, animation)
+    if needed <= MEMORY_LIMIT_BYTES:
+        return True
+    # One line per magnifier preparation decision, not per frame or paint.
+    _LOG.info(
+        "Animated magnifier skipped: needs %d MiB for %d frames, limit %d MiB",
+        needed // (1024 * 1024), animation.frame_count, MEMORY_LIMIT_BYTES // (1024 * 1024),
+    )
+    return False
 
 
 class AnimatedMagnifierJob:

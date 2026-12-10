@@ -1,5 +1,6 @@
 from __future__ import annotations
 from .animated_image import set_retained_frame_limit_mib
+from .animated_magnifier import set_memory_limit_mib as set_magnifier_animation_memory_mib
 from .cloud_files import online_only_message
 
 from .i18n import tr
@@ -1772,6 +1773,9 @@ class ViewerWindow(QMainWindow):
         self.viewer.set_magnifier_options(
             allow_outside_image=bool(self.settings.get("magnifier_allow_outside_image", True)),
         )
+        set_magnifier_animation_memory_mib(
+            int(self.settings.get("magnifier_animation_memory_mib", 2048))
+        )
         self.viewer.set_magnifier_animation_enabled(
             bool(self.settings.get("magnifier_animation_enabled", False))
         )
@@ -1892,6 +1896,8 @@ class ViewerWindow(QMainWindow):
         if "auto_open_adjacent_book" in changed:
             self.auto_open_adjacent_book = bool(changed["auto_open_adjacent_book"])
             self._slideshow_skip_next_for_book = None
+        if "magnifier_animation_memory_mib" in changed:
+            set_magnifier_animation_memory_mib(int(changed["magnifier_animation_memory_mib"]))
         if "magnifier_animation_enabled" in changed:
             self.viewer.set_magnifier_animation_enabled(
                 bool(changed["magnifier_animation_enabled"])

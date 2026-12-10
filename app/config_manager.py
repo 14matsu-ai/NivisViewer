@@ -296,6 +296,7 @@ class ConfigManager(QObject):
         "magnifier_zoom": 2.0,
         "magnifier_allow_outside_image": True,
         "magnifier_animation_enabled": False,
+        "magnifier_animation_memory_mib": 2048,
         "magnifier_size": 220,
         "viewer_downscale_algorithm": "auto",
         "viewer_upscale_algorithm": "auto",
@@ -1183,6 +1184,11 @@ class ConfigManager(QObject):
             None if isinstance(normalized.get("viewer_animation_frame_memory_mib"), bool)
             else normalized.get("viewer_animation_frame_memory_mib"),
             default=256, minimum=16, maximum=4096,
+        )
+        normalized["magnifier_animation_memory_mib"] = cls._clamped_int(
+            None if isinstance(normalized.get("magnifier_animation_memory_mib"), bool)
+            else normalized.get("magnifier_animation_memory_mib"),
+            default=2048, minimum=256, maximum=16384,
         )
         normalized["viewer_adaptive_maximum"] = cls._clamped_int(
             None if isinstance(normalized.get("viewer_adaptive_maximum"), bool)

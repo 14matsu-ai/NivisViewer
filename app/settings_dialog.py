@@ -392,7 +392,7 @@ TAB_SETTING_KEYS: dict[str, tuple[str, ...]] = {
         "treat_square_image_as_single", "square_image_tolerance_percent",
         "book_open_position", "viewer_canvas_click_direction", "viewer_canvas_left_click_action",
         "viewer_slider_wheel_single_page_enabled", "magnifier_allow_outside_image",
-        "magnifier_animation_enabled",
+        "magnifier_animation_enabled", "magnifier_animation_memory_mib",
         "viewer_prefetch_preset", "viewer_prefetch_direction_priority_enabled",
         "viewer_memory_mode", "viewer_animation_frame_memory_mib",
         "viewer_decode_workers", "viewer_zip_read_ahead_enabled",
@@ -1305,6 +1305,8 @@ class SettingsDialog(QDialog):
         self.magnifier_animation_checkbox.setChecked(
             bool(defaults["magnifier_animation_enabled"])
         )
+        self.magnifier_animation_memory_spin.setValue(int(defaults["magnifier_animation_memory_mib"]))
+        self.magnifier_animation_memory_spin.setEnabled(self.magnifier_animation_checkbox.isChecked())
         self.magnifier_allow_outside_image_checkbox.setChecked(
             bool(defaults["magnifier_allow_outside_image"])
         )
@@ -2186,8 +2188,16 @@ class SettingsDialog(QDialog):
         self.magnifier_animation_checkbox = QCheckBox(
             tr('ルーペ内でもアニメーションを再生する（メモリ大）'), magnifier_resampling_group,
         )
-        self.magnifier_animation_checkbox.setToolTip(tr('ルーペの中でもアニメーションGIF／WebP／PNGを再生します。ZipPlaForkと同じく、拡大後の画像を全コマ分あらかじめ作ってから表示するため、画質とカーソル移動の滑らかさは静止画のルーペと同じです。ただし「拡大後の1コマ分×コマ数」のメモリと、コマ数に比例した準備時間が必要です（例: 2000×3000の画像を2倍で見ると1コマ約96MB、30コマで約2.9GB）。メモリ使用量が大きく、多くの人には不要なため既定ではOFFです。「アニメーションのコマ保持上限」を超える場合や準備中は1コマ目を表示します。'))
+        self.magnifier_animation_checkbox.setToolTip(tr('ルーペの中でもアニメーションGIF／WebP／PNGを再生します。拡大後の画像を全コマ分あらかじめ作ってから表示するため、画質とカーソル移動の滑らかさは静止画のルーペと同じです。ただし「拡大後の1コマ分×コマ数」のメモリと、コマ数に比例した準備時間が必要です（例: 画面に約1000×1000で表示している画像を2倍で見ると1コマ約16MB、40コマで約640MB）。メモリ使用量が大きく、多くの人には不要なため既定ではOFFです。準備中や「ルーペ用アニメーションのメモリ上限」を超える場合は1コマ目を表示します。'))
         magnifier_resampling_form.addRow(self.magnifier_animation_checkbox)
+        self.magnifier_animation_memory_spin = QSpinBox(magnifier_resampling_group)
+        self.magnifier_animation_memory_spin.setRange(256, 16384)
+        self.magnifier_animation_memory_spin.setSingleStep(256)
+        self.magnifier_animation_memory_spin.setSuffix(' MiB')
+        self.magnifier_animation_memory_spin.setToolTip(tr('ルーペでアニメーションを再生するときに、拡大済みのコマを保持してよい量の上限です（画像1枚あたり）。これを超える画像は、ルーペ内では1コマ目を表示します。'))
+        self.magnifier_animation_memory_spin.setEnabled(False)
+        self.magnifier_animation_checkbox.toggled.connect(self.magnifier_animation_memory_spin.setEnabled)
+        magnifier_resampling_form.addRow(tr('ルーペ用アニメーションのメモリ上限:'), self.magnifier_animation_memory_spin)
         self.magnifier_downscale_algorithm_combo = QComboBox(
             magnifier_resampling_group
         )
@@ -3667,6 +3677,10 @@ class SettingsDialog(QDialog):
         self.magnifier_animation_checkbox.setChecked(
             bool(self.config.get("magnifier_animation_enabled", False))
         )
+        self.magnifier_animation_memory_spin.setValue(
+            int(self.config.get("magnifier_animation_memory_mib", 2048))
+        )
+        self.magnifier_animation_memory_spin.setEnabled(self.magnifier_animation_checkbox.isChecked())
         self.magnifier_allow_outside_image_checkbox.setChecked(
             bool(self.config.get("magnifier_allow_outside_image", True))
         )
@@ -4628,6 +4642,7 @@ class SettingsDialog(QDialog):
             ),
             "magnifier_allow_outside_image": self.magnifier_allow_outside_image_checkbox.isChecked(),
             "magnifier_animation_enabled": self.magnifier_animation_checkbox.isChecked(),
+            "magnifier_animation_memory_mib": self.magnifier_animation_memory_spin.value(),
             "viewer_prefetch_preset": preset,
             "viewer_prefetch_direction_priority_enabled": (
                 self.prefetch_direction_priority_checkbox.isChecked()

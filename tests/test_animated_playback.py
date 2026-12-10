@@ -435,7 +435,9 @@ def test_magnifier_animation_respects_frame_memory_limit(qapp, monkeypatch):
     animation = create_animated_image(_encode("GIF", durations=(100, 100, 100)), ".gif", (40, 30))
     widget = _magnifier_widget(qapp, animation, monkeypatch, clock)
     widget.set_magnifier_animation_enabled(True)
-    monkeypatch.setattr(animated, "RETAINED_FRAME_LIMIT_BYTES", 1)
+    from app import animated_magnifier
+
+    monkeypatch.setattr(animated_magnifier, "MEMORY_LIMIT_BYTES", 1)
     try:
         assert widget.toggle_magnifier(widget.rect().center())
         assert widget.wait_for_rendering()
@@ -503,9 +505,53 @@ def test_magnifier_animation_setting_round_trip(tmp_path: Path, qapp):
     try:
         box = dialog.magnifier_animation_checkbox
         assert not box.isChecked()
-        assert "ZipPlaFork" in box.toolTip()
+        assert "ZipPlaFork" not in box.toolTip()
+        spin = dialog.magnifier_animation_memory_spin
+        assert spin.value() == 2048 and not spin.isEnabled()
         box.setChecked(True)
+        assert spin.isEnabled()
+        spin.setValue(4096)
         dialog.apply_settings()
         assert config.get("magnifier_animation_enabled") is True
+        assert config.get("magnifier_animation_memory_mib") == 4096
     finally:
         dialog.close()
+
+
+def test_magnifier_animation_runs_in_viewer_window_for_typical_gif(tmp_path: Path, qapp):
+    """A 600x600, 40-frame GIF needs ~540 MiB at 2x: above the 256 MiB page
+    frame limit, so the magnifier has its own, larger limit."""
+    from PIL import Image
+    from app import animated_magnifier
+    from tests.test_application_controller import close_controller, make_controller, wait_until
+
+    folder = tmp_path / "book"
+    folder.mkdir()
+    frames = [Image.new("RGB", (600, 600), (i * 6 % 255, 100, 50)) for i in range(40)]
+    buffer = io.BytesIO()
+    frames[0].save(buffer, "GIF", save_all=True, append_images=frames[1:], duration=80, loop=0)
+    (folder / "a.gif").write_bytes(buffer.getvalue())
+    controller = make_controller(tmp_path, qapp)
+    try:
+        viewer = controller.open_path(folder / "a.gif")
+        assert wait_until(qapp, lambda: bool(viewer.viewer._images)
+                          and viewer.viewer._images[0].animation is not None, timeout=5)
+        viewer.apply_settings({"magnifier_animation_enabled": True,
+                               "magnifier_animation_memory_mib": 2048})
+        viewer.resize(1600, 1000)
+        viewer.show()
+        QTest.qWaitForWindowExposed(viewer)
+        qapp.processEvents()
+        widget = viewer.viewer
+        widget.grab()
+        assert widget.toggle_magnifier(widget.rect().center())
+        widget.wait_for_rendering()
+        qapp.processEvents()
+        assert widget.magnifier_active
+        image = widget._images[0]
+        needed = animated_magnifier.magnified_frames_bytes(widget._magnifier_key, image.animation)
+        assert needed > 256 * 1024 * 1024
+        assert len(widget._magnifier_animation_jobs) == 1
+        widget.cancel_magnifier()
+    finally:
+        close_controller(controller, qapp)
