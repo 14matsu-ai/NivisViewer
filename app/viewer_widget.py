@@ -54,7 +54,8 @@ from .viewer_render import (
     normalize_upscale_algorithm,
     resampling_policy_for_legacy_mode,
 )
-from .animated_magnifier import AnimatedMagnifierJob, fits_frame_memory_limit
+from . import animated_magnifier
+from .animated_magnifier import AnimatedMagnifierJob, fits_frame_memory_limit, magnified_frames_bytes
 if TYPE_CHECKING:
     from .animated_image import AnimatedImage
 from .viewer_presentation_state import (
@@ -415,6 +416,8 @@ class ViewerWidget(QWidget):
         self.magnifier_animation_enabled = False
         self._magnifier_animation_deadline: float | None = None
         self._magnifier_animation_jobs: dict[str, AnimatedMagnifierJob] = {}
+        # image_id -> (needed MiB, limit MiB) when playback was skipped.
+        self._magnifier_animation_skipped: dict[str, tuple[int, int]] = {}
         self._resize_render_timer = QTimer(self)
         self._resize_render_timer.setSingleShot(True)
         self._resize_render_timer.setInterval(120)
@@ -766,6 +769,7 @@ class ViewerWidget(QWidget):
         for job in self._magnifier_animation_jobs.values():
             job.cancel()
         self._magnifier_animation_jobs.clear()
+        self._magnifier_animation_skipped.clear()
 
     def _ensure_magnifier_animation(
         self,
@@ -779,12 +783,17 @@ class ViewerWidget(QWidget):
         if current is not None:
             current.cancel()
             self._magnifier_animation_jobs.pop(image.image_id, None)
-        if (
-            not self.magnifier_animation_enabled
-            or animation is None
-            or not fits_frame_memory_limit(key, animation)
-        ):
-            # Over the limit the magnifier keeps the static first frame.
+        self._magnifier_animation_skipped.pop(image.image_id, None)
+        if not self.magnifier_animation_enabled or animation is None:
+            return
+        if not fits_frame_memory_limit(key, animation):
+            # Over the limit the magnifier keeps the static first frame and
+            # says so, so a stopped animation is not mistaken for a bug.
+            mib = 1024 * 1024
+            self._magnifier_animation_skipped[image.image_id] = (
+                -(-magnified_frames_bytes(key, animation) // mib),
+                animated_magnifier.MEMORY_LIMIT_BYTES // mib,
+            )
             return
         job = AnimatedMagnifierJob(animation, key)
         self._magnifier_animation_jobs[image.image_id] = job
@@ -3563,6 +3572,9 @@ class ViewerWidget(QWidget):
                         painter.drawImage(origin, frame)
                     else:
                         painter.drawPixmap(origin, pixmap)
+            self._draw_magnifier_animation_notice(
+                painter, [image_id for _, image_id in self._magnifier_spread_layout],
+            )
             return
         if self.magnifier_active and self._magnifier_pixmap is not None:
             normalized = self._magnifier_source_normalized
@@ -3575,6 +3587,7 @@ class ViewerWidget(QWidget):
             self._draw_single_magnifier_page(
                 painter, frame if frame is not None else self._magnifier_pixmap, normalized,
             )
+            self._draw_magnifier_animation_notice(painter, [self._magnifier_source_image_id])
             return
         if self.magnifier_selecting and self._magnifier_selection_rect is not None:
             painter.fillRect(
@@ -3585,6 +3598,41 @@ class ViewerWidget(QWidget):
             pen.setWidth(2)
             painter.setPen(pen)
             painter.drawRect(self._magnifier_selection_rect.adjusted(0, 0, -1, -1))
+
+    def _draw_magnifier_animation_notice(
+        self,
+        painter: QPainter,
+        image_ids: Iterable[str | None],
+    ) -> None:
+        skipped = [
+            self._magnifier_animation_skipped[image_id]
+            for image_id in image_ids
+            if image_id in self._magnifier_animation_skipped
+        ]
+        if not skipped:
+            return
+        needed = max(item[0] for item in skipped)
+        limit = skipped[0][1]
+        text = tr('メモリ上限のため、ルーペ内のアニメーションは1コマ目で停止中（必要 約{p0} MiB／上限 {p1} MiB）', p0=f"{needed:,}", p1=f"{limit:,}")
+        painter.save()
+        metrics = painter.fontMetrics()
+        margin, pad = 10, 8
+        width = min(self.width() - 2 * margin, metrics.horizontalAdvance(text) + 2 * pad)
+        box = QRect(margin, margin, max(1, width), 0)
+        bounds = metrics.boundingRect(
+            box.adjusted(pad, 0, -pad, 0), int(Qt.TextFlag.TextWordWrap), text,
+        )
+        box.setHeight(bounds.height() + 2 * pad - 2)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 170))
+        painter.drawRoundedRect(box, 6, 6)
+        painter.setPen(QColor("#ffd27a"))
+        painter.drawText(
+            box.adjusted(pad, pad - 1, -pad, -pad + 1),
+            int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap),
+            text,
+        )
+        painter.restore()
 
     def _draw_single_magnifier_page(
         self, painter: QPainter, pixmap: QPixmap | QImage, normalized: QRectF,

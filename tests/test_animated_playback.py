@@ -412,6 +412,7 @@ def test_magnifier_plays_prerendered_frames_when_enabled(qapp, monkeypatch):
         while not job.finished and monotonic() < deadline:
             QTest.qWait(5)
         assert job.finished and job.frames is not None and len(job.frames) == 3
+        assert not widget._magnifier_animation_skipped
         # Every frame was magnified with the magnifier artifact geometry.
         assert all(frame.width() == job.frames[0].width() for frame in job.frames)
         assert job.frames[0].width() > 40
@@ -444,6 +445,20 @@ def test_magnifier_animation_respects_frame_memory_limit(qapp, monkeypatch):
         qapp.processEvents()
         assert widget.magnifier_active
         assert not widget._magnifier_animation_jobs  # stays on the first frame
+        needed, limit = widget._magnifier_animation_skipped["anim"]
+        assert needed >= 1 and limit == 0
+        drawn = []
+        original = widget._draw_magnifier_animation_notice
+        monkeypatch.setattr(
+            widget, "_draw_magnifier_animation_notice",
+            lambda painter, ids: (drawn.append(list(ids)), original(painter, ids)),
+        )
+        with_notice = widget.grab().toImage().pixelColor(14, 14)
+        assert drawn and drawn[-1] == ["anim"]
+        widget._magnifier_animation_skipped.clear()
+        without_notice = widget.grab().toImage().pixelColor(14, 14)
+        assert with_notice != without_notice
+        assert widget.cancel_magnifier() or True
     finally:
         widget.close()
         animation.close()
