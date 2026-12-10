@@ -1,4 +1,5 @@
 from __future__ import annotations
+from .animated_image import set_retained_frame_limit_mib
 from .cloud_files import online_only_message
 
 from .i18n import tr
@@ -418,6 +419,9 @@ class ViewerWindow(QMainWindow):
         self.contrast = max(0.1, min(3.0, float(self.settings.get("contrast", 1.0))))
         self.gamma = max(0.1, min(5.0, float(self.settings.get("gamma", 1.0))))
         self.cache_size = int(self.settings.get("cache_size", 10))
+        set_retained_frame_limit_mib(
+            int(self.settings.get("viewer_animation_frame_memory_mib", 256))
+        )
         self.rotation_angle = int(self.settings.get("rotation_angle", 0)) % 360
         self.slideshow_interval_ms = int(self.settings.get("slideshow_interval_ms", 3000))
         self.slideshow_repeat = bool(self.settings.get("slideshow_repeat", False))
@@ -1798,6 +1802,8 @@ class ViewerWindow(QMainWindow):
         self._update_status()
 
     def apply_settings(self, changed: dict[str, object]) -> None:
+        if "viewer_animation_frame_memory_mib" in changed:
+            set_retained_frame_limit_mib(int(changed["viewer_animation_frame_memory_mib"]))
         if "viewer_delete_mode" in changed:
             self.viewer_delete_shortcut.setEnabled(
                 str(changed["viewer_delete_mode"]) != "disabled"

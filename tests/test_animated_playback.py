@@ -325,3 +325,23 @@ def test_opened_animation_plays_in_viewer_window(tmp_path: Path, qapp, name):
         assert wait_until(qapp, lambda: animation.decoded_frame_count >= 2, timeout=5)
     finally:
         close_controller(controller, qapp)
+
+
+def test_frame_memory_limit_setting(tmp_path: Path, qapp, monkeypatch):
+    from app.config_manager import ConfigManager
+
+    monkeypatch.setattr(animated, "RETAINED_FRAME_LIMIT_BYTES", animated.RETAINED_FRAME_LIMIT_BYTES)
+    config = ConfigManager(tmp_path / "config.json")
+    config.load()
+    assert config.get("viewer_animation_frame_memory_mib") == 256
+    config.apply({"viewer_animation_frame_memory_mib": 99999})
+    assert config.get("viewer_animation_frame_memory_mib") == 4096
+    animated.set_retained_frame_limit_mib(16)
+    # 40x30x4x200 frames = 960000 bytes: below 16 MiB, so every frame is kept.
+    assert AnimatedImage(b"x", (0.1,) * 200, (40, 30)).retain_all_frames
+    # 1000x1000x4x10 = 40 MB: above 16 MiB, so it streams.
+    assert not AnimatedImage(b"x", (0.1,) * 10, (1000, 1000)).retain_all_frames
+    animated.set_retained_frame_limit_mib(64)
+    assert AnimatedImage(b"x", (0.1,) * 10, (1000, 1000)).retain_all_frames
+    animated.set_retained_frame_limit_mib(1)  # clamped to the 16 MiB minimum
+    assert animated.RETAINED_FRAME_LIMIT_BYTES == 16 * 1024 * 1024

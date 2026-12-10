@@ -318,6 +318,7 @@ class ConfigManager(QObject):
         "viewer_prefetch_pdf_forward_units": 3,
         "viewer_prefetch_pdf_backward_units": 3,
         "viewer_memory_mode": "auto",
+        "viewer_animation_frame_memory_mib": 256,
         "viewer_decode_workers": 1,
         "viewer_zip_read_ahead_enabled": True,
         "viewer_spread_parallel_trial": True,
@@ -1176,6 +1177,11 @@ class ConfigManager(QObject):
             normalized["viewer_prefetch_execution_mode"] = "burst"
         if not isinstance(normalized.get("viewer_prefetch_execution_mode"), str) or normalized.get("viewer_prefetch_execution_mode") not in ("reserve", "burst", "auto"):
             normalized["viewer_prefetch_execution_mode"] = "reserve"
+        normalized["viewer_animation_frame_memory_mib"] = cls._clamped_int(
+            None if isinstance(normalized.get("viewer_animation_frame_memory_mib"), bool)
+            else normalized.get("viewer_animation_frame_memory_mib"),
+            default=256, minimum=16, maximum=4096,
+        )
         normalized["viewer_adaptive_maximum"] = cls._clamped_int(
             None if isinstance(normalized.get("viewer_adaptive_maximum"), bool)
             else normalized.get("viewer_adaptive_maximum"), default=8, minimum=4, maximum=12,

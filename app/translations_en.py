@@ -1765,3 +1765,5 @@ ENGLISH.update({
     '正方形の許容差:': 'Square tolerance:',
     '長辺に対する縦横の差です。10%なら短辺が長辺の90%以上の画像を単独表示します。0%は正方形だけが対象です。': 'Difference between width and height relative to the longer side. At 10%, images whose shorter side is at least 90% of the longer side are shown alone. At 0%, only exact squares qualify.',
 })
+
+ENGLISH.update({'アニメーションのコマ保持上限:': 'Animation frame memory limit:', 'アニメーションGIF／WebP／PNGの1枚あたり、展開したコマを保持する上限です。全コマがこの量を超える画像は、少し先のコマだけを保持し、1周ごとに展開し直します（メモリは減り、CPU負荷は増えます）。次に開いた画像から反映します。': 'Upper limit for decoded frames kept per animated GIF / WebP / PNG. When all frames would exceed it, only the next few frames are kept and frames are decoded again on each loop (less memory, more CPU). Applies to images opened afterwards.'})

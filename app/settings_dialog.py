@@ -393,7 +393,8 @@ TAB_SETTING_KEYS: dict[str, tuple[str, ...]] = {
         "book_open_position", "viewer_canvas_click_direction", "viewer_canvas_left_click_action",
         "viewer_slider_wheel_single_page_enabled", "magnifier_allow_outside_image",
         "viewer_prefetch_preset", "viewer_prefetch_direction_priority_enabled",
-        "viewer_memory_mode", "viewer_decode_workers", "viewer_zip_read_ahead_enabled",
+        "viewer_memory_mode", "viewer_animation_frame_memory_mib",
+        "viewer_decode_workers", "viewer_zip_read_ahead_enabled",
         "viewer_spread_parallel_trial", "viewer_current_extra_trial",
         "viewer_raster_execution_limit",
         "viewer_near_prefetch_parallel",
@@ -1311,6 +1312,7 @@ class SettingsDialog(QDialog):
         }
         self._select_data(self.prefetch_preset_combo, defaults["viewer_prefetch_preset"])
         self._select_data(self.viewer_memory_mode_combo, defaults["viewer_memory_mode"])
+        self.viewer_animation_memory_spin.setValue(int(defaults["viewer_animation_frame_memory_mib"]))
         self._select_data(self.viewer_decode_workers_combo, defaults["viewer_decode_workers"])
         self.viewer_zip_read_ahead_checkbox.setChecked(defaults["viewer_zip_read_ahead_enabled"])
         self.viewer_spread_parallel_checkbox.setChecked(defaults["viewer_spread_parallel_trial"])
@@ -2063,6 +2065,12 @@ class SettingsDialog(QDialog):
         memory_help = QLabel(tr('保持画像と準備中の予約に使う量です。変更は開いている本にも反映します。並列数や優先画面数を増やしても予算は解除しません。自動ではシステムの空きメモリに応じて調整します。'), memory_group)
         memory_help.setWordWrap(True)
         memory_form.addRow(memory_help)
+        self.viewer_animation_memory_spin = QSpinBox(memory_group)
+        self.viewer_animation_memory_spin.setRange(16, 4096)
+        self.viewer_animation_memory_spin.setSingleStep(16)
+        self.viewer_animation_memory_spin.setSuffix(' MiB')
+        self.viewer_animation_memory_spin.setToolTip(tr('アニメーションGIF／WebP／PNGの1枚あたり、展開したコマを保持する上限です。全コマがこの量を超える画像は、少し先のコマだけを保持し、1周ごとに展開し直します（メモリは減り、CPU負荷は増えます）。次に開いた画像から反映します。'))
+        memory_form.addRow(tr('アニメーションのコマ保持上限:'), self.viewer_animation_memory_spin)
         trial_group = QGroupBox(tr('並列読み込み'), tab)
         trial_form = QFormLayout(trial_group)
         self.viewer_decode_workers_combo = QComboBox(trial_group)
@@ -3776,6 +3784,9 @@ class SettingsDialog(QDialog):
             self.viewer_memory_mode_combo,
             self.config.get("viewer_memory_mode", "auto"),
         )
+        self.viewer_animation_memory_spin.setValue(
+            int(self.config.get("viewer_animation_frame_memory_mib", 256))
+        )
         self._select_data(self.viewer_decode_workers_combo, self.config.get("viewer_decode_workers", 1))
         self.viewer_zip_read_ahead_checkbox.setChecked(self.config.get("viewer_zip_read_ahead_enabled", True))
         self.viewer_spread_parallel_checkbox.setChecked(self.config.get("viewer_spread_parallel_trial", True))
@@ -4611,6 +4622,7 @@ class SettingsDialog(QDialog):
             "viewer_memory_mode": str(
                 self.viewer_memory_mode_combo.currentData() or "auto"
             ),
+            "viewer_animation_frame_memory_mib": self.viewer_animation_memory_spin.value(),
             "viewer_decode_workers": int(self.viewer_decode_workers_combo.currentData() or 1),
             "viewer_zip_read_ahead_enabled": self.viewer_zip_read_ahead_checkbox.isChecked(),
             "viewer_spread_parallel_trial": self.viewer_spread_parallel_checkbox.isChecked(),

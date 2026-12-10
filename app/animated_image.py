@@ -40,7 +40,10 @@ _LOG = logging.getLogger("nivisviewer.animation")
 ANIMATED_SUFFIXES = frozenset({".gif", ".webp", ".png", ".apng"})
 DELAY_MINIMUM_SECONDS = 1.0 / 150.0
 DELAY_DEFAULT_SECONDS = 0.1
-RETAINED_FRAME_LIMIT_BYTES = 256 * 1024 * 1024
+DEFAULT_RETAINED_FRAME_LIMIT_MIB = 256
+MIN_RETAINED_FRAME_LIMIT_MIB = 16
+MAX_RETAINED_FRAME_LIMIT_MIB = 4096
+RETAINED_FRAME_LIMIT_BYTES = DEFAULT_RETAINED_FRAME_LIMIT_MIB * 1024 * 1024
 STREAMING_LOOKAHEAD_FRAMES = 4
 MAX_ANIMATION_PAYLOAD_BYTES = 512 * 1024 * 1024
 # Frames decoded per background task.  Painting resubmits while it still
@@ -49,6 +52,17 @@ FRAMES_PER_DECODE_TASK = 8
 _BYTES_PER_PIXEL = 4
 
 _EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="nivis-animation")
+
+
+def set_retained_frame_limit_mib(mib: int) -> None:
+    """User setting: frames per animation kept in memory before streaming.
+
+    Applies to animations opened afterwards; an open animation keeps the
+    limit it was created with so cache accounting stays balanced.
+    """
+    global RETAINED_FRAME_LIMIT_BYTES
+    value = max(MIN_RETAINED_FRAME_LIMIT_MIB, min(MAX_RETAINED_FRAME_LIMIT_MIB, int(mib)))
+    RETAINED_FRAME_LIMIT_BYTES = value * 1024 * 1024
 
 
 # --------------------------------------------------------------------------
@@ -173,7 +187,7 @@ class AnimatedImage:
         size: tuple[int, int],
         *,
         adjustments: tuple[float, float, float] = (1.0, 1.0, 1.0),
-        retained_frame_limit_bytes: int = RETAINED_FRAME_LIMIT_BYTES,
+        retained_frame_limit_bytes: int | None = None,
         frame_offset: int = 0,
         clock: Callable[[], float] = monotonic,
     ) -> None:
@@ -189,6 +203,8 @@ class AnimatedImage:
         # not part of the animation).
         self._frame_offset = max(0, int(frame_offset))
         self._clock = clock
+        if retained_frame_limit_bytes is None:
+            retained_frame_limit_bytes = RETAINED_FRAME_LIMIT_BYTES
         frame_bytes = self.size[0] * self.size[1] * _BYTES_PER_PIXEL
         self.estimated_frame_bytes = frame_bytes * self.frame_count
         self.retain_all_frames = self.estimated_frame_bytes <= retained_frame_limit_bytes
