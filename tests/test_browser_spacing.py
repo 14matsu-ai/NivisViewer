@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QFormLayout, QListView, QStyleOptionViewItem
 from app.browser_item_delegate import BrowserItemDelegate
 from app.browser_sort import BrowserDisplayDensity
 from app.browser_window import BrowserWindow
+from app.explorer_list_view import ExplorerListView
 from app.config_manager import ConfigManager
 from app.i18n import install_ui_language
 from app.settings_dialog import SettingsDialog
@@ -219,6 +220,7 @@ def test_settings_apply_updates_existing_browser_without_thumbnail_invalidation(
     for method in ('redetect_winrar', 'redetect_seven_zip', 'redetect_ffmpeg'):
         monkeypatch.setattr(SettingsDialog, method, lambda self: None)
     window, store, _folder = make_window(tmp_path, qapp, count=3)
+    window.config.apply({'browser_thumbnail_arrangement': 'left'})
     dialog = SettingsDialog(window.config)
     try:
         window._thumbnail_request_timer.stop()
@@ -250,8 +252,10 @@ def test_settings_apply_updates_existing_browser_without_thumbnail_invalidation(
 @pytest.mark.parametrize('x', [0, 7, 32])
 def test_exact_wrap_boundary_keeps_actual_visible_rows_at_visible_priority(qapp, tmp_path, x):
     view, delegate, model = synthetic_grid(qapp, tmp_path, BrowserDisplayDensity.MEDIUM, 760,
-                                         item_spacing_x=x, item_spacing_y=9)
+                                         item_spacing_x=x, item_spacing_y=9,
+                                         view_type=ExplorerListView)
     try:
+        view.set_thumbnail_grid(delegate.grid_metrics.grid_size, delegate.cell_size.height(), "left")
         # Keep the vertical scrollbar visible and choose an exact pitch multiple.
         chrome = view.width() - view.viewport().width()
         view.resize(delegate.grid_metrics.grid_size.width() * 4 + chrome, 420)

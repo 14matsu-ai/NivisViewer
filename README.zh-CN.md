@@ -34,7 +34,7 @@ NivisViewer 的名称源自拉丁语中表示“雪”的 *nix, nivis*。\
 
 同一用户从同一便携版文件夹再次启动程序，或从资源管理器连续执行“打开”命令时，请求会安全地转交给现有进程。复制到其他位置的便携版会作为独立实例运行。移动便携版文件夹后，由于可执行文件路径改变，需要重新注册 Windows 文件关联。
 
-只有用户在设置中明确注册时，Windows 集成才会启用。程序可加入“打开方式”和默认应用候选列表，但不会强制修改 Windows 默认应用或 UserChoice。便携版不附带 WinRAR 或 7-Zip，但包含 pypdfium2／PDFium。
+只有用户在设置中明确注册时，Windows 集成才会启用。程序可加入“打开方式”和默认应用候选列表，但不会强制修改 Windows 默认应用或 UserChoice。便携版附带 pypdfium2／PDFium 和 7-Zip Extra 的 x64 命令行工具。
 
 程序尚未进行代码签名，因此运行下载的发布包时，Windows SmartScreen 可能显示警告。报告问题时，可以从 Viewer 的“帮助”菜单复制诊断信息。日志保存在 `data\logs\NivisViewer.log`，不会自动发送到外部。
 
@@ -45,7 +45,7 @@ NivisViewer 的名称源自拉丁语中表示“雪”的 *nix, nivis*。\
 - 单张图片（将其所在文件夹内的受支持图片作为一本书打开）
 - ZIP / CBZ
 - RAR / CBR（使用用户环境中的 WinRAR 或 7-Zip）
-- 7z / CB7（使用受支持的 WinRAR 命令行配置或用户环境中的 7-Zip）
+- 7z / CB7（使用兼容的外部命令行工具或便携版附带的 `7za.exe`）
 - PDF（使用 pypdfium2 v5／PDFium）
 - 图片：JPEG、PNG、WebP、AVIF、JPEG XL（JXL）、BMP、GIF、TIFF、ICO、PSD、PSB、KRA、ORA、CLIP、XCF、AI、SVG
   - 动画 GIF／WebP／PNG（APNG）可在 Viewer 中播放（含跨页和旋转；放大镜与 Browser 缩略图显示第一帧）
@@ -58,7 +58,7 @@ KRA和ORA显示文件中保存的合成图像。Phase 2中的CLIP仅显示Canvas
 
 阅读 RAR／7z／CBR／CB7 时，程序会从 Windows 文件关联、标准安装位置、PATH，或“设置 → 压缩包”中指定的 WinRAR／7-Zip 路径选择已识别的外部命令行工具。如果用户安装的 WinRAR 附带受支持的官方控制台工具，仅为阅读 RAR／CBR 无需另装 7-Zip。程序不会启动未知的文件关联应用，也不会将其交给 ShellExecute。
 
-NivisViewer 不会自动下载或安装 WinRAR、7-Zip，发布包也不包含它们的二进制文件。目前确认可用的 WinRAR 控制台工具仅支持 RAR。如果该工具无法将 7z／CB7 内容输出到 stdout，程序会安全地返回 `unsupported_archive`；只有存在可用的 7-Zip 时，才会尝试一次回退。
+打开 7z／CB7 时，便携版按现有设置顺序优先尝试外部命令行工具。如果找不到可用工具，或外部工具不支持该格式，则使用附带的 `7za.exe`。许可证全文和对应的源代码位于便携版的 `_internal/licenses/7-Zip/`。[7-Zip 26.06 官方源代码](https://github.com/ip7z/7zip/releases/download/26.06/7z2606-src.tar.xz)
 
 程序可以检测加密的压缩包和 PDF，但不支持输入密码。对于分卷 RAR，普通 `.rar` 文件和首卷 `.part1.rar` 会被列为候选书籍；后续的 `.part2.rar` 及 `.r00` 等文件会从书籍列表中排除。`.7z.001` 等分卷 7z 尚未正式支持。固实压缩包只提取所需页面，因此跳至靠后的页面可能较慢。
 

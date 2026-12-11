@@ -14,6 +14,7 @@ from typing import Any
 
 from PySide6.QtCore import QObject, Signal
 from .browser_sort import normalize_browser_random_seed, normalize_browser_sort_key
+from .browser_thumbnail_grid import DEFAULT_THUMBNAIL_ARRANGEMENT, normalize_thumbnail_arrangement
 from .folder_sort_rules import SORT_RULES_KEY, normalize_folder_sort_rules
 from .thumbnail_render import THUMBNAIL_ENCODER_QUALITY, normalize_thumbnail_webp_quality
 from .i18n import detect_windows_ui_language, normalize_ui_language
@@ -214,6 +215,7 @@ class ConfigManager(QObject):
         "browser_tag_text_color": "#ffffff",
         "browser_preserve_search_for_viewer_roundtrip": True,
         "browser_display_density": "standard",
+        "browser_thumbnail_arrangement": DEFAULT_THUMBNAIL_ARRANGEMENT,
         "browser_item_spacing_x": 0,
         "browser_item_spacing_y": 0,
         "browser_cell_padding": 0,
@@ -312,6 +314,10 @@ class ConfigManager(QObject):
         "brightness": 1.0,
         "contrast": 1.0,
         "gamma": 1.0,
+        "viewer_image_filter_presets": None,
+        "viewer_image_filter_slots": {},
+        "viewer_image_filter_folders": {},
+        "viewer_image_filter_scope": "book",
         "cache_size": 10,
         "viewer_prefetch_preset": "standard",
         "viewer_prefetch_direction_priority_enabled": True,
@@ -917,6 +923,9 @@ class ConfigManager(QObject):
             normalized["browser_display_density"] = cls.DEFAULTS[
                 "browser_display_density"
             ]
+        normalized["browser_thumbnail_arrangement"] = normalize_thumbnail_arrangement(
+            normalized.get("browser_thumbnail_arrangement")
+        )
         for key in ("browser_item_spacing_x", "browser_item_spacing_y"):
             normalized[key] = cls._clamped_int(
                 normalized.get(key), default=0, minimum=0, maximum=32,

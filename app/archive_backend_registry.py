@@ -9,6 +9,7 @@ from .archive_backend import (
     ArchiveBackendError,
     ArchiveErrorCode,
     EXTERNAL_ARCHIVE_EXTENSIONS,
+    SEVEN_ZIP_EXTENSIONS,
 )
 from .seven_zip_backend import SevenZipBackend
 from .seven_zip_locator import SevenZipLocator
@@ -39,7 +40,10 @@ class _FailoverArchiveBackend:
         key = self._key(archive_path)
         with self._lock:
             selected = self._selected_by_archive.get(key)
-        if selected is not None:
+        if selected is not None and (
+            selected is self.alternative
+            or Path(archive_path).suffix.casefold() not in SEVEN_ZIP_EXTENSIONS
+        ):
             return selected.list_entries(archive_path, cancel_token=cancel_token)
         try:
             listing = self.primary.list_entries(
@@ -112,6 +116,7 @@ class ArchiveBackendRegistry:
         association_resolver: WindowsFileAssociationResolver | None = None,
         seven_zip_backend: ArchiveBackend | None = None,
         winrar_backend: ArchiveBackend | None = None,
+        bundled_seven_zip_path: Path | None = None,
     ) -> None:
         self.config_manager = config_manager
         self.association_resolver = (
@@ -125,6 +130,7 @@ class ArchiveBackendRegistry:
         )
         self._provided_seven_zip_backend = seven_zip_backend
         self._provided_winrar_backend = winrar_backend
+        self._bundled_seven_zip_path = bundled_seven_zip_path
         self._lock = RLock()
         self._selected: dict[str, ArchiveBackend] = {}
         self._owned_backends: set[ArchiveBackend] = set()
@@ -164,6 +170,16 @@ class ArchiveBackendRegistry:
                 close()
 
     def _select_backend(self, extension: str) -> ArchiveBackend:
+        external = self._select_external_backend(extension)
+        if extension not in SEVEN_ZIP_EXTENSIONS or self._bundled_seven_zip_path is None:
+            return external
+        bundled = SevenZipBackend(bundled_executable=self._bundled_seven_zip_path)
+        if not bundled.is_available():
+            return external
+        self._owned_backends.add(bundled)
+        return _FailoverArchiveBackend(external, bundled)
+
+    def _select_external_backend(self, extension: str) -> ArchiveBackend:
         if (
             self._provided_seven_zip_backend is not None
             and self._provided_winrar_backend is None

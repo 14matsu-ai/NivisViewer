@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .browser_thumbnail_grid import THUMBNAIL_ARRANGEMENT_LABELS
+
 from .browser_workflow_settings import BrowserWorkflowSettings, gesture_help_row
 from .browser_workflow_policy import WORKFLOW_DEFAULTS
 
@@ -21,6 +23,7 @@ from PySide6.QtCore import (
     QRunnable,
     QSize,
     QThreadPool,
+    QTimer,
     QUrl,
     Qt,
     Signal,
@@ -107,6 +110,7 @@ from .thumbnail_render import (
     FRAME_RATIOS,
 )
 from .seven_zip_locator import SevenZipInfo, SevenZipLocator
+from .settings_cache_usage import CacheStatisticsReader, SettingsCacheUsage
 from .viewer_commands import COMMAND_CHOICES
 from .shortcut_catalog import (
     SPECS_BY_SCOPE,
@@ -416,7 +420,8 @@ TAB_SETTING_KEYS: dict[str, tuple[str, ...]] = {
         *WORKFLOW_DEFAULTS,
         "thumbnail_size", "thumbnail_frame_ratio", "thumbnail_crop_mode",
         "browser_thumbnail_display_mode", "browser_folder_fallback_background", "browser_file_fallback_background",
-        "browser_display_density", "browser_item_spacing_x", "browser_item_spacing_y", "browser_cell_padding",
+        "browser_display_density", "browser_thumbnail_arrangement",
+        "browser_item_spacing_x", "browser_item_spacing_y", "browser_cell_padding",
         "browser_sort_key", "browser_sort_order", "browser_random_seed", "browser_folders_first",
         "browser_sidebar_open_focus_first", "browser_shift_arrows_switch_focus",
         "browser_location_history_limit", "browser_search_history_limit", "browser_tag_grouped",
@@ -718,6 +723,8 @@ class SettingsDialog(QDialog):
         *,
         cache_usage_getter: Callable[[], int] | None = None,
         cache_statistics_getter: Callable[[], dict[str, object]] | None = None,
+        prepare_cache_statistics: Callable[[], CacheStatisticsReader] | None = None,
+        defer_tabs: bool = False,
         seven_zip_locator: SevenZipLocator | None = None,
         winrar_locator: WinRARLocator | None = None,
         ffmpeg_locator: FFmpegLocator | None = None,
@@ -733,6 +740,16 @@ class SettingsDialog(QDialog):
         self._pdfium_service = pdfium_service
         self._cache_usage_getter = cache_usage_getter
         self._cache_statistics_getter = cache_statistics_getter
+        self._prepare_cache_statistics = prepare_cache_statistics
+        self._cache_usage = SettingsCacheUsage(self)
+        self._cache_usage.completed.connect(self._on_cache_usage_completed)
+        self._cache_first_paint = False
+        self._cache_clear_pending = False
+        self._cache_usage_display = (
+            tr('取得中…') if any((cache_usage_getter, cache_statistics_getter, prepare_cache_statistics)) else self._format_bytes(0),
+            "",
+        )
+        self._defer_tabs = defer_tabs
         self._last_save_error_reported: str | None = None
         self._seven_zip_locator = seven_zip_locator or SevenZipLocator()
         self._winrar_locator = winrar_locator or WinRARLocator()
@@ -758,6 +775,7 @@ class SettingsDialog(QDialog):
         self._gimp_probe_generation = 0
         self._gimp_probe_workers: dict[int, _GimpProbeWorker] = {}
         self._initial_probe_started = False
+        self._visible_tab_probes_started: set[str] = set()
         self._custom_prefetch_values = {
             "image_forward_units": int(
                 self.config.get("viewer_prefetch_image_forward_units", 3)
@@ -779,12 +797,10 @@ class SettingsDialog(QDialog):
         )
 
         self._build_ui()
-        self.load_current_values()
-        self._normalize_tooltip_layout()
 
-    def _normalize_tooltip_layout(self) -> None:
+    def _normalize_tooltip_layout(self, page: QWidget) -> None:
         """Keep Settings tooltips readable without changing their wording."""
-        for widget in self.findChildren(QWidget):
+        for widget in page.findChildren(QWidget):
             tooltip = widget.toolTip()
             if tooltip:
                 widget.setToolTip(_wrap_tooltip_text(tooltip))
@@ -792,20 +808,23 @@ class SettingsDialog(QDialog):
     def _build_ui(self) -> None:
         self.tabs = QTabWidget(self)
         self._scroll_areas: list[QScrollArea] = []
-        self.tabs.addTab(self._scrollable_tab(self._build_viewer_tab()), "Viewer")
-        self.tabs.addTab(self._scrollable_tab(self._build_browser_tab()), "Browser")
-        self.tabs.addTab(self._scrollable_tab(self._build_file_tab()), tr('ファイル'))
-        self.tabs.addTab(self._scrollable_tab(self._build_archive_tab()), tr('書庫'))
-        self.tabs.addTab(self._scrollable_tab(self._build_mouse_tab()), "Mouse")
-        self.tabs.addTab(
-            self._scrollable_tab(self._build_windows_tab()),
-            tr('Windows連携'),
+        self._built_tabs: set[str] = set()
+        self._tab_specs = (
+            ("viewer", "Viewer", self._build_viewer_tab, self._load_viewer_values, self._viewer_values),
+            ("browser", "Browser", self._build_browser_tab, self._load_browser_values, self._browser_values),
+            ("file", tr('ファイル'), self._build_file_tab, self._load_file_values, self._file_values),
+            ("archive", tr('書庫'), self._build_archive_tab, self._load_archive_values, self._archive_values),
+            ("mouse", "Mouse", self._build_mouse_tab, self._load_mouse_values, self._mouse_values),
+            ("windows", tr('Windows連携'), self._build_windows_tab, self.refresh_registration_status, None),
+            ("shortcuts", tr('ショートカット'), self._build_shortcuts_tab, self._load_shortcut_controls, self._shortcuts_values),
+            ("general", tr('一般'), self._build_general_tab, self._load_general_values, self._general_values),
         )
-        self.tabs.addTab(
-            self._build_shortcuts_tab(),
-            tr('ショートカット'),
-        )
-        self.tabs.addTab(self._scrollable_tab(self._build_general_tab()), tr('一般'))
+        for index, (scope, title, _build, _load, _values) in enumerate(self._tab_specs):
+            page = QWidget(self.tabs) if scope == "shortcuts" else self._scrollable_tab()
+            self.tabs.addTab(page, title)
+            if index == 0 or not self._defer_tabs:
+                self._ensure_tab(index)
+        self.tabs.currentChanged.connect(self._on_tab_changed)
 
         self.button_box = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok
@@ -822,28 +841,55 @@ class SettingsDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.addWidget(self.tabs, 1)
         layout.addWidget(self.button_box)
+
+    def _ensure_tab(self, index: int) -> None:
+        scope, _title, build, load, _read = self._tab_specs[index]
+        if scope in self._built_tabs:
+            return
+        page = self.tabs.widget(index)
+        if scope == "shortcuts":
+            build(page)
+        else:
+            content = build()
+            policy = content.sizePolicy()
+            policy.setHorizontalPolicy(QSizePolicy.Policy.Ignored)
+            content.setSizePolicy(policy)
+            page.setWidget(content)
+        self._built_tabs.add(scope)
+        load()
+        self._normalize_tooltip_layout(page)
         if active_ui_language() == "en":
-            # Longer translated labels may need a row above their controls.
-            # Keep the existing Japanese layout and fonts unchanged.
-            for form in self.findChildren(QFormLayout):
+            for form in page.findChildren(QFormLayout):
                 form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
 
-    def _scrollable_tab(self, content: QWidget) -> QScrollArea:
+    def _on_tab_changed(self, index: int) -> None:
+        if index < 0 or self._probes_closed:
+            return
+        self._ensure_tab(index)
+        if self._defer_tabs and self.isVisible():
+            self._start_tab_probes(self._tab_specs[index][0])
+
+    def _start_tab_probes(self, scope: str) -> None:
+        if scope in self._visible_tab_probes_started:
+            return
+        self._visible_tab_probes_started.add(scope)
+        if scope == "archive":
+            self.redetect_winrar()
+            self.redetect_seven_zip()
+        elif scope == "browser":
+            self.redetect_ffmpeg()
+
+    def _scrollable_tab(self) -> QScrollArea:
         scroll = QScrollArea(self)
         scroll.setObjectName("settings_scroll_area")
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
-        content_policy = content.sizePolicy()
-        content_policy.setHorizontalPolicy(QSizePolicy.Policy.Ignored)
-        content.setSizePolicy(content_policy)
-        scroll.setWidget(content)
         self._scroll_areas.append(scroll)
         return scroll
 
-    def _build_shortcuts_tab(self) -> QWidget:
-        tab = QWidget(self)
+    def _build_shortcuts_tab(self, tab: QWidget) -> QWidget:
         tab.setObjectName("shortcuts_tab")
         layout = QVBoxLayout(tab)
         search_row = QHBoxLayout()
@@ -1082,10 +1128,6 @@ class SettingsDialog(QDialog):
         layout.addWidget(self.shortcut_status)
         self.shortcut_search_edit.textChanged.connect(self._filter_shortcut_rows)
         return tab
-
-    def showEvent(self, event: QEvent) -> None:  # type: ignore[override]
-        super().showEvent(event)
-        self._position_shortcut_move_buttons()
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # type: ignore[override]
         if isinstance(watched, _ShortcutPage) and event.type() == QEvent.Type.LayoutRequest:
@@ -1388,6 +1430,7 @@ class SettingsDialog(QDialog):
         self.thumbnail_preserve_alpha_checkbox.setChecked(bool(defaults["thumbnail_preserve_alpha"]))
         self.thumbnail_cache_max_edge_spin.setValue(int(defaults["thumbnail_cache_max_edge"]))
         self._select_data(self.browser_display_density_combo, defaults["browser_display_density"])
+        self._select_data(self.browser_thumbnail_arrangement_combo, defaults["browser_thumbnail_arrangement"])
         self._select_data(self.browser_filename_display_combo, defaults["browser_filename_display"])
         self.browser_filename_gap_spin.setValue(int(defaults["browser_filename_gap"]))
         self.browser_filename_padding_y_spin.setValue(int(defaults["browser_filename_padding_y"]))
@@ -2731,6 +2774,11 @@ class SettingsDialog(QDialog):
             self.browser_display_density_combo.addItem(tr(label), value.value)
         list_form.addRow(tr('表示密度:'), self.browser_display_density_combo)
 
+        self.browser_thumbnail_arrangement_combo = QComboBox(list_group)
+        for mode, label in THUMBNAIL_ARRANGEMENT_LABELS.items():
+            self.browser_thumbnail_arrangement_combo.addItem(tr(label), mode)
+        list_form.addRow(tr('サムネイルの並べ方:'), self.browser_thumbnail_arrangement_combo)
+
         self.browser_sort_key_combo = QComboBox(list_group)
         for label, key, order in BROWSER_SORT_CHOICES:
             self.browser_sort_key_combo.addItem(tr(label), f"{key}:{order}")
@@ -3668,12 +3716,11 @@ class SettingsDialog(QDialog):
         self.viewer_pdf_prefetch_backward_spin.setEnabled(individual)
 
     def load_current_values(self) -> None:
-        self.browser_workflow_settings.load(self.config.data)
-        for key, spin in self.browser_icon_margin_spins.items():
-            spin.setValue(normalize_browser_icon_margin(self.config.get(key, -1)))
-        self.mouse_side_buttons_folder_navigation_checkbox.setChecked(
-            bool(self.config.get("mouse_side_buttons_folder_navigation", False))
-        )
+        for scope, _title, _build, load, _values in self._tab_specs:
+            if scope in self._built_tabs:
+                load()
+
+    def _load_viewer_values(self) -> None:
         self.magnifier_animation_checkbox.setChecked(
             bool(self.config.get("magnifier_animation_enabled", False))
         )
@@ -3684,67 +3731,12 @@ class SettingsDialog(QDialog):
         self.magnifier_allow_outside_image_checkbox.setChecked(
             bool(self.config.get("magnifier_allow_outside_image", True))
         )
-        self.ui_language_combo.setCurrentIndex(max(
-            0, self.ui_language_combo.findData(self.config.get("ui_language", "ja")),
-        ))
         behavior = str(self.config.get("open_viewer_behavior", "reuse_or_create"))
         index = self.open_behavior_combo.findData(behavior)
         self.open_behavior_combo.setCurrentIndex(max(0, index))
-        self._load_shortcut_controls()
         self.bring_to_front_checkbox.setChecked(
             bool(self.config.get("bring_viewer_to_front_on_open", True))
         )
-        self.delete_confirm_focus_yes_checkbox.setChecked(
-            bool(
-                self.config.get(
-                    "file_operation_delete_confirm_focus_yes",
-                    False,
-                )
-            )
-        )
-        self.delete_skip_confirmation_checkbox.setChecked(
-            bool(
-                self.config.get(
-                    "file_operation_delete_skip_confirmation",
-                    False,
-                )
-            )
-        )
-        self._sync_delete_confirmation_controls()
-        self._select_data(
-            self.favorite_drop_default_operation_combo,
-            self.config.get("favorite_drop_default_operation", "copy"),
-        )
-        self.favorite_drop_ctrl_inverts_checkbox.setChecked(
-            bool(self.config.get("favorite_drop_ctrl_inverts_operation", True))
-        )
-        self.favorite_drop_confirm_move_checkbox.setChecked(
-            bool(self.config.get("favorite_drop_confirm_move", True))
-        )
-        self.favorite_drop_confirm_focus_yes_checkbox.setChecked(
-            bool(self.config.get("favorite_drop_confirm_focus_yes", False))
-        )
-        self.sidebar_drop_folders_to_favorites_checkbox.setChecked(
-            bool(self.config.get("sidebar_drop_folders_to_favorites", False))
-        )
-        self.sidebar_shift_drop_folders_to_favorites_checkbox.setChecked(
-            bool(self.config.get("sidebar_shift_drop_folders_to_favorites", True))
-        )
-        self.sidebar_drop_disable_file_operations_checkbox.setChecked(
-            bool(self.config.get("sidebar_drop_disable_file_operations", False))
-        )
-        self._sync_favorite_drop_confirmation_controls()
-        self._select_data(
-            self.viewer_delete_mode_combo,
-            self.config.get("viewer_delete_mode", "disabled"),
-        )
-        self.viewer_delete_skip_confirmation_checkbox.setChecked(
-            bool(self.config.get("viewer_delete_skip_confirmation", False))
-        )
-        self.viewer_delete_confirm_focus_yes_checkbox.setChecked(
-            bool(self.config.get("viewer_delete_confirm_focus_yes", False))
-        )
-        self._sync_viewer_delete_confirmation_controls()
         self.loop_navigation_checkbox.setChecked(
             bool(self.config.get("loop_book_navigation", False))
         )
@@ -3883,6 +3875,12 @@ class SettingsDialog(QDialog):
         self.fullscreen_hide_delay_spin.setValue(
             int(self.config.get("fullscreen_ui_hide_delay_ms", 0))
         )
+        self._sync_gap_enabled(self.join_spread_checkbox.isChecked())
+
+    def _load_browser_values(self) -> None:
+        self.browser_workflow_settings.load(self.config.data)
+        for key, spin in self.browser_icon_margin_spins.items():
+            spin.setValue(normalize_browser_icon_margin(self.config.get(key, -1)))
         self.thumbnail_size_spin.setValue(int(self.config.get("thumbnail_size", 180)))
         self._select_data(
             self.thumbnail_frame_ratio_combo,
@@ -3932,6 +3930,10 @@ class SettingsDialog(QDialog):
         self._select_data(
             self.browser_filename_display_combo,
             self.config.get("browser_filename_display", "one_line"),
+        )
+        self._select_data(
+            self.browser_thumbnail_arrangement_combo,
+            self.config.get("browser_thumbnail_arrangement"),
         )
         self.browser_show_type_badge_checkbox.setChecked(
             bool(self.config.get("browser_show_type_badge", True))
@@ -4009,26 +4011,6 @@ class SettingsDialog(QDialog):
             ),
         )
         self._sync_browser_folder_snapshot_cache_controls()
-        self._select_data(
-            self.browser_wheel_scroll_mode_combo,
-            self.config.get("browser_wheel_scroll_mode", "system"),
-        )
-        self.browser_wheel_scroll_custom_spin.setValue(
-            int(self.config.get("browser_wheel_scroll_custom_rows", 3))
-        )
-        self.browser_wheel_scroll_pixels_spin.setValue(
-            float(self.config.get(
-                "browser_wheel_scroll_fixed_pixels",
-                BROWSER_WHEEL_SCROLL_DEFAULT_PIXELS,
-            ))
-        )
-        self.browser_wheel_scroll_viewport_spin.setValue(
-            float(self.config.get(
-                "browser_wheel_scroll_viewport_percent",
-                BROWSER_WHEEL_SCROLL_DEFAULT_VIEWPORT_PERCENT,
-            ))
-        )
-        self._sync_browser_wheel_scroll_controls()
         self._sync_browser_grid_preset()
         self._browser_random_seed = self.config.get("browser_random_seed", 0)
         # Random ignores direction, but an unchanged dialog must not rewrite
@@ -4142,6 +4124,62 @@ class SettingsDialog(QDialog):
             self.browser_external_drop_combo,
             self.config.get("browser_external_drop_behavior", "focus_only"),
         )
+        self._set_cache_usage_display(*self._cache_usage_display)
+
+    def _load_file_values(self) -> None:
+        self.delete_confirm_focus_yes_checkbox.setChecked(
+            bool(
+                self.config.get(
+                    "file_operation_delete_confirm_focus_yes",
+                    False,
+                )
+            )
+        )
+        self.delete_skip_confirmation_checkbox.setChecked(
+            bool(
+                self.config.get(
+                    "file_operation_delete_skip_confirmation",
+                    False,
+                )
+            )
+        )
+        self._sync_delete_confirmation_controls()
+        self._select_data(
+            self.favorite_drop_default_operation_combo,
+            self.config.get("favorite_drop_default_operation", "copy"),
+        )
+        self.favorite_drop_ctrl_inverts_checkbox.setChecked(
+            bool(self.config.get("favorite_drop_ctrl_inverts_operation", True))
+        )
+        self.favorite_drop_confirm_move_checkbox.setChecked(
+            bool(self.config.get("favorite_drop_confirm_move", True))
+        )
+        self.favorite_drop_confirm_focus_yes_checkbox.setChecked(
+            bool(self.config.get("favorite_drop_confirm_focus_yes", False))
+        )
+        self.sidebar_drop_folders_to_favorites_checkbox.setChecked(
+            bool(self.config.get("sidebar_drop_folders_to_favorites", False))
+        )
+        self.sidebar_shift_drop_folders_to_favorites_checkbox.setChecked(
+            bool(self.config.get("sidebar_shift_drop_folders_to_favorites", True))
+        )
+        self.sidebar_drop_disable_file_operations_checkbox.setChecked(
+            bool(self.config.get("sidebar_drop_disable_file_operations", False))
+        )
+        self._sync_favorite_drop_confirmation_controls()
+        self._select_data(
+            self.viewer_delete_mode_combo,
+            self.config.get("viewer_delete_mode", "disabled"),
+        )
+        self.viewer_delete_skip_confirmation_checkbox.setChecked(
+            bool(self.config.get("viewer_delete_skip_confirmation", False))
+        )
+        self.viewer_delete_confirm_focus_yes_checkbox.setChecked(
+            bool(self.config.get("viewer_delete_confirm_focus_yes", False))
+        )
+        self._sync_viewer_delete_confirmation_controls()
+
+    def _load_archive_values(self) -> None:
         self._select_data(
             self.archive_backend_combo,
             self.config.get("archive_backend_preference", "auto"),
@@ -4155,6 +4193,31 @@ class SettingsDialog(QDialog):
         self.svg_loading_checkbox.setChecked(bool(self.config.get("svg_loading_enabled", True)))
         self.seven_zip_path_edit.setText(
             str(self.config.get("seven_zip_executable", "") or "")
+        )
+
+    def _load_mouse_values(self) -> None:
+        self._select_data(
+            self.browser_wheel_scroll_mode_combo,
+            self.config.get("browser_wheel_scroll_mode", "system"),
+        )
+        self.browser_wheel_scroll_custom_spin.setValue(
+            int(self.config.get("browser_wheel_scroll_custom_rows", 3))
+        )
+        self.browser_wheel_scroll_pixels_spin.setValue(
+            float(self.config.get(
+                "browser_wheel_scroll_fixed_pixels",
+                BROWSER_WHEEL_SCROLL_DEFAULT_PIXELS,
+            ))
+        )
+        self.browser_wheel_scroll_viewport_spin.setValue(
+            float(self.config.get(
+                "browser_wheel_scroll_viewport_percent",
+                BROWSER_WHEEL_SCROLL_DEFAULT_VIEWPORT_PERCENT,
+            ))
+        )
+        self._sync_browser_wheel_scroll_controls()
+        self.mouse_side_buttons_folder_navigation_checkbox.setChecked(
+            bool(self.config.get("mouse_side_buttons_folder_navigation", False))
         )
         self.mouse_gestures_checkbox.setChecked(
             bool(self.config.get("mouse_gestures_enabled", True))
@@ -4196,10 +4259,12 @@ class SettingsDialog(QDialog):
             self.mouse_forward_action_combo,
             self.config.get("mouse_forward_button_action", ""),
         )
-        self._sync_gap_enabled(self.join_spread_checkbox.isChecked())
         self._sync_gesture_controls(self.mouse_gestures_checkbox.isChecked())
-        self.refresh_cache_usage()
-        self.refresh_registration_status()
+
+    def _load_general_values(self) -> None:
+        self.ui_language_combo.setCurrentIndex(max(
+            0, self.ui_language_combo.findData(self.config.get("ui_language", "ja")),
+        ))
 
     @property
     def _folder_fallback_custom_color(self) -> str:
@@ -4557,70 +4622,23 @@ class SettingsDialog(QDialog):
         }
 
     def _sync_viewer_close_shortcut_status(self) -> bool:
-        return self._sync_shortcut_status()
+        return "shortcuts" not in self._built_tabs or self._sync_shortcut_status()
 
     def values(self) -> dict[str, object]:
-        shortcut_values = self._shortcut_values_from_ui()
-        bindings = dict(self._gesture_bindings_base)
-        for pattern, combo in (
-            ("D", self.gesture_down_combo),
-            ("U", self.gesture_up_combo),
-            ("L", self.gesture_left_combo),
-            ("R", self.gesture_right_combo),
-        ):
-            command = str(combo.currentData() or "")
-            if command:
-                bindings[pattern] = command
-            else:
-                bindings.pop(pattern, None)
+        values: dict[str, object] = {}
+        for scope, _title, _build, _load, read in self._tab_specs:
+            if read is not None and scope in self._built_tabs:
+                values.update(read())
+        return values
+
+    def _viewer_values(self) -> dict[str, object]:
         preset = str(self.prefetch_preset_combo.currentData() or "standard")
         if preset == "custom":
             self._custom_prefetch_values = self._prefetch_spin_values()
         custom_prefetch = self._custom_prefetch_values
         return {
-            "ui_language": self.ui_language_combo.currentData(),
             "open_viewer_behavior": self.open_behavior_combo.currentData(),
-            "shortcut_bindings": shortcut_values,
-            "browser_cancel_clears_filters": (
-                self.browser_cancel_clears_filters_checkbox.isChecked()
-            ),
-            "viewer_close_shortcut": (
-                shortcut_values["viewer"].get("viewer_close", [""])[0]
-                if shortcut_values["viewer"].get("viewer_close", [])
-                else ""
-            ),
-            "viewer_slideshow_chord_enabled": self.viewer_slideshow_chord_checkbox.isChecked(),
             "bring_viewer_to_front_on_open": self.bring_to_front_checkbox.isChecked(),
-            "file_operation_delete_confirm_focus_yes": (
-                self.delete_confirm_focus_yes_checkbox.isChecked()
-            ),
-            "file_operation_delete_skip_confirmation": (
-                self.delete_skip_confirmation_checkbox.isChecked()
-            ),
-            "favorite_drop_default_operation": str(
-                self.favorite_drop_default_operation_combo.currentData() or "copy"
-            ),
-            "favorite_drop_ctrl_inverts_operation": (
-                self.favorite_drop_ctrl_inverts_checkbox.isChecked()
-            ),
-            "favorite_drop_confirm_move": (
-                self.favorite_drop_confirm_move_checkbox.isChecked()
-            ),
-            "favorite_drop_confirm_focus_yes": (
-                self.favorite_drop_confirm_focus_yes_checkbox.isChecked()
-            ),
-            "sidebar_drop_folders_to_favorites": (
-                self.sidebar_drop_folders_to_favorites_checkbox.isChecked()
-            ),
-            "sidebar_shift_drop_folders_to_favorites": (
-                self.sidebar_shift_drop_folders_to_favorites_checkbox.isChecked()
-            ),
-            "sidebar_drop_disable_file_operations": (
-                self.sidebar_drop_disable_file_operations_checkbox.isChecked()
-            ),
-            "viewer_delete_mode": str(self.viewer_delete_mode_combo.currentData()),
-            "viewer_delete_skip_confirmation": self.viewer_delete_skip_confirmation_checkbox.isChecked(),
-            "viewer_delete_confirm_focus_yes": self.viewer_delete_confirm_focus_yes_checkbox.isChecked(),
             "loop_book_navigation": self.loop_navigation_checkbox.isChecked(),
             "join_spread_pages": self.join_spread_checkbox.isChecked(),
             "gap": self.gap_spin.value(),
@@ -4708,6 +4726,10 @@ class SettingsDialog(QDialog):
                 self.fullscreen_bottom_edge_trigger_spin.value()
             ),
             "fullscreen_ui_hide_delay_ms": self.fullscreen_hide_delay_spin.value(),
+        }
+
+    def _browser_values(self) -> dict[str, object]:
+        return {
             "thumbnail_size": self.thumbnail_size_spin.value(),
             **{key: spin.value() for key, spin in self.browser_icon_margin_spins.items()},
             "thumbnail_frame_ratio": str(
@@ -4728,18 +4750,6 @@ class SettingsDialog(QDialog):
                 custom_key: self.browser_icon_size_custom_spins[custom_key].value()
                 for _key, custom_key, _label in ICON_SIZE_SETTING_SPECS
             },
-            "browser_wheel_scroll_mode": str(
-                self.browser_wheel_scroll_mode_combo.currentData() or "system"
-            ),
-            "browser_wheel_scroll_custom_rows": (
-                self.browser_wheel_scroll_custom_spin.value()
-            ),
-            "browser_wheel_scroll_fixed_pixels": (
-                self.browser_wheel_scroll_pixels_spin.value()
-            ),
-            "browser_wheel_scroll_viewport_percent": (
-                self.browser_wheel_scroll_viewport_spin.value()
-            ),
             "thumbnail_quality_mode": str(
                 self.thumbnail_quality_mode_combo.currentData()
             ),
@@ -4749,6 +4759,7 @@ class SettingsDialog(QDialog):
             "browser_display_density": str(
                 self.browser_display_density_combo.currentData()
             ),
+            "browser_thumbnail_arrangement": self.browser_thumbnail_arrangement_combo.currentData(),
             "browser_sort_key": BROWSER_SORT_CHOICES[self.browser_sort_key_combo.currentIndex()][1],
             "browser_sort_order": (
                 self._browser_random_sort_order
@@ -4868,6 +4879,45 @@ class SettingsDialog(QDialog):
             "browser_external_drop_behavior": str(
                 self.browser_external_drop_combo.currentData() or "focus_only"
             ),
+            **self.browser_workflow_settings.values(),
+        }
+
+    def _file_values(self) -> dict[str, object]:
+        return {
+            "file_operation_delete_confirm_focus_yes": (
+                self.delete_confirm_focus_yes_checkbox.isChecked()
+            ),
+            "file_operation_delete_skip_confirmation": (
+                self.delete_skip_confirmation_checkbox.isChecked()
+            ),
+            "favorite_drop_default_operation": str(
+                self.favorite_drop_default_operation_combo.currentData() or "copy"
+            ),
+            "favorite_drop_ctrl_inverts_operation": (
+                self.favorite_drop_ctrl_inverts_checkbox.isChecked()
+            ),
+            "favorite_drop_confirm_move": (
+                self.favorite_drop_confirm_move_checkbox.isChecked()
+            ),
+            "favorite_drop_confirm_focus_yes": (
+                self.favorite_drop_confirm_focus_yes_checkbox.isChecked()
+            ),
+            "sidebar_drop_folders_to_favorites": (
+                self.sidebar_drop_folders_to_favorites_checkbox.isChecked()
+            ),
+            "sidebar_shift_drop_folders_to_favorites": (
+                self.sidebar_shift_drop_folders_to_favorites_checkbox.isChecked()
+            ),
+            "sidebar_drop_disable_file_operations": (
+                self.sidebar_drop_disable_file_operations_checkbox.isChecked()
+            ),
+            "viewer_delete_mode": str(self.viewer_delete_mode_combo.currentData()),
+            "viewer_delete_skip_confirmation": self.viewer_delete_skip_confirmation_checkbox.isChecked(),
+            "viewer_delete_confirm_focus_yes": self.viewer_delete_confirm_focus_yes_checkbox.isChecked(),
+        }
+
+    def _archive_values(self) -> dict[str, object]:
+        return {
             "archive_backend_preference": str(
                 self.archive_backend_combo.currentData() or "auto"
             ),
@@ -4877,7 +4927,28 @@ class SettingsDialog(QDialog):
             "ai_loading_enabled": self.ai_loading_checkbox.isChecked(),
             "svg_loading_enabled": self.svg_loading_checkbox.isChecked(),
             "seven_zip_executable": self.seven_zip_path_edit.text().strip().strip('"'),
-            **self.browser_workflow_settings.values(),
+        }
+
+    def _mouse_values(self) -> dict[str, object]:
+        bindings = dict(self._gesture_bindings_base)
+        for pattern, combo in (
+            ("D", self.gesture_down_combo),
+            ("U", self.gesture_up_combo),
+            ("L", self.gesture_left_combo),
+            ("R", self.gesture_right_combo),
+        ):
+            command = str(combo.currentData() or "")
+            if command:
+                bindings[pattern] = command
+            else:
+                bindings.pop(pattern, None)
+        return {
+            "browser_wheel_scroll_mode": str(
+                self.browser_wheel_scroll_mode_combo.currentData() or "system"
+            ),
+            "browser_wheel_scroll_custom_rows": self.browser_wheel_scroll_custom_spin.value(),
+            "browser_wheel_scroll_fixed_pixels": self.browser_wheel_scroll_pixels_spin.value(),
+            "browser_wheel_scroll_viewport_percent": self.browser_wheel_scroll_viewport_spin.value(),
             "mouse_gestures_enabled": self.mouse_gestures_checkbox.isChecked(),
             "browser_folder_gestures_enabled": (
                 self.browser_folder_gestures_checkbox.isChecked()
@@ -4894,58 +4965,64 @@ class SettingsDialog(QDialog):
             "mouse_side_buttons_folder_navigation": self.mouse_side_buttons_folder_navigation_checkbox.isChecked(),
         }
 
+    def _shortcuts_values(self) -> dict[str, object]:
+        shortcut_values = self._shortcut_values_from_ui()
+        return {
+            "shortcut_bindings": shortcut_values,
+            "browser_cancel_clears_filters": (
+                self.browser_cancel_clears_filters_checkbox.isChecked()
+            ),
+            "viewer_close_shortcut": (
+                shortcut_values["viewer"].get("viewer_close", [""])[0]
+                if shortcut_values["viewer"].get("viewer_close", [])
+                else ""
+            ),
+            "viewer_slideshow_chord_enabled": self.viewer_slideshow_chord_checkbox.isChecked(),
+        }
+
+    def _general_values(self) -> dict[str, object]:
+        return {
+            "ui_language": self.ui_language_combo.currentData(),
+        }
+
     def apply_settings(self) -> dict[str, object]:
         if not self._sync_viewer_close_shortcut_status():
             return {}
         values = self.values()
-        requested_winrar = str(values.pop("winrar_executable", "") or "")
-        requested_path = str(values.pop("seven_zip_executable", "") or "")
+        requested_winrar = values.pop("winrar_executable", None)
+        requested_path = values.pop("seven_zip_executable", None)
         changed = self.config.apply(values, save=True)
         self._report_save_error()
-        current_winrar = str(self.config.get("winrar_executable", "") or "")
-        if requested_winrar == current_winrar:
-            self.redetect_winrar()
-        elif not requested_winrar:
-            archive_changed = self.config.apply(
-                {"winrar_executable": ""},
-                save=True,
-            )
-            changed.update(archive_changed)
-            self.redetect_winrar()
-        else:
-            self._start_winrar_probe(
-                requested_winrar,
-                apply_on_success=True,
-                accept_after=False,
-            )
-        current_path = str(self.config.get("seven_zip_executable", "") or "")
-        if requested_path == current_path:
-            self.redetect_seven_zip()
-        elif not requested_path:
-            archive_changed = self.config.apply(
-                {"seven_zip_executable": ""},
-                save=True,
-            )
-            changed.update(archive_changed)
-            self.redetect_seven_zip()
-        else:
-            self._start_seven_zip_probe(
-                requested_path,
-                apply_on_success=True,
-                accept_after=False,
-            )
+        pending_paths = []
+        for key, value, edit, redetect, probe in (
+            ("winrar_executable", requested_winrar, "winrar_path_edit", self.redetect_winrar, self._start_winrar_probe),
+            ("seven_zip_executable", requested_path, "seven_zip_path_edit", self.redetect_seven_zip, self._start_seven_zip_probe),
+        ):
+            if value is None:
+                continue
+            requested = str(value)
+            current = str(self.config.get(key, "") or "")
+            if requested == current:
+                redetect()
+            elif not requested:
+                changed.update(self.config.apply({key: ""}, save=True))
+                redetect()
+            else:
+                pending_paths.append((edit, requested))
+                probe(requested, apply_on_success=True, accept_after=False)
         self.load_current_values()
-        if requested_winrar and requested_winrar != current_winrar:
-            self.winrar_path_edit.setText(requested_winrar)
-        if requested_path and requested_path != current_path:
-            self.seven_zip_path_edit.setText(requested_path)
+        for edit, requested in pending_paths:
+            getattr(self, edit).setText(requested)
+        if not self._cache_clear_pending and "thumbnail_disk_cache_enabled" in changed:
+            self.refresh_cache_usage()
         self.settings_applied.emit(changed)
         return changed
 
     def accept(self) -> None:  # type: ignore[override]
         if not self._sync_viewer_close_shortcut_status():
             return
-        requested_winrar = self.winrar_path_edit.text().strip().strip('"')
+        archive_values = self._archive_values() if "archive" in self._built_tabs else {}
+        requested_winrar = archive_values.get("winrar_executable", "")
         current_winrar = str(self.config.get("winrar_executable", "") or "")
         if requested_winrar and requested_winrar != current_winrar:
             values = self.values()
@@ -4962,7 +5039,7 @@ class SettingsDialog(QDialog):
                 accept_after=True,
             )
             return
-        requested_path = self.seven_zip_path_edit.text().strip().strip('"')
+        requested_path = archive_values.get("seven_zip_executable", "")
         current_path = str(self.config.get("seven_zip_executable", "") or "")
         if requested_path and requested_path != current_path:
             values = self.values()
@@ -4998,8 +5075,10 @@ class SettingsDialog(QDialog):
         if self._probes_closed:
             return
         self._probes_closed = True
+        self._cache_usage.cancel()
         self._release_check_generation += 1
-        self._invalidate_gimp_probe()
+        if "archive" in self._built_tabs:
+            self._invalidate_gimp_probe()
         self._probe_generation += 1
         self._winrar_probe_generation += 1
         self._ffmpeg_probe_generation += 1
@@ -5068,6 +5147,16 @@ class SettingsDialog(QDialog):
         super().closeEvent(event)
         self._delete_when_probes_finish()
 
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        super().paintEvent(event)
+        if not self._cache_first_paint:
+            self._cache_first_paint = True
+            QTimer.singleShot(0, self, self._request_initial_cache_usage)
+
+    def _request_initial_cache_usage(self) -> None:
+        if not self._cache_clear_pending:
+            self.refresh_cache_usage()
+
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
         screen = self.screen() or QGuiApplication.primaryScreen()
@@ -5080,7 +5169,9 @@ class SettingsDialog(QDialog):
                 min(maximum_width, max(520, self.width())),
                 min(maximum_height, max(480, self.height())),
             )
-        if not self._initial_probe_started:
+        if self._defer_tabs:
+            self._on_tab_changed(self.tabs.currentIndex())
+        elif not self._initial_probe_started:
             self._initial_probe_started = True
             self.redetect_winrar()
             self.redetect_seven_zip()
@@ -5364,42 +5455,81 @@ class SettingsDialog(QDialog):
             )
             if answer != QMessageBox.StandardButton.Yes:
                 return
+        self._cache_usage.cancel()
+        self._cache_clear_pending = True
+        self._set_cache_usage_display(tr('削除処理を要求しました。'))
         self.cache_clear_requested.emit()
-        self.cache_usage_label.setText(tr('削除処理を要求しました。'))
 
     def refresh_cache_usage(self) -> None:
-        if self._cache_statistics_getter is not None:
+        if self._probes_closed:
+            return
+        self._cache_clear_pending = False
+        if not self._cache_first_paint or not self.isVisible():
+            return
+        prepare = self._prepare_cache_statistics
+        read_statistics = self._cache_statistics_getter
+        read_usage = self._cache_usage_getter
+        if prepare is None and read_statistics is None and read_usage is None:
+            self._set_cache_usage_display(self._format_bytes(0))
+            return
+
+        def read_legacy(_cancelled):
+            if read_statistics is not None:
+                try:
+                    stats = read_statistics()
+                    if stats:
+                        return stats
+                except Exception:
+                    if read_usage is None:
+                        raise
+            if read_usage is None:
+                raise ValueError("Cache usage is unavailable")
+            return int(read_usage())
+
+        self._cache_usage.cancel()
+        self._set_cache_usage_display(tr('取得中…'))
+        if prepare is not None:
             try:
-                stats = self._cache_statistics_getter()
+                reader = prepare()
             except Exception:
-                stats = {}
-            if stats:
+                self._set_cache_usage_display(tr('取得できません'))
+                return
+        else:
+            reader = read_legacy
+        self._cache_usage.start(reader)
+
+    @Slot(object)
+    def _on_cache_usage_completed(self, result: object) -> None:
+        if self._probes_closed or self._cache_clear_pending:
+            return
+        try:
+            if isinstance(result, dict):
+                stats = result
                 used = max(0, int(stats.get("usage_bytes", 0)))
                 entries = max(0, int(stats.get("entry_count", 0)))
                 growth = max(0, int(stats.get("session_growth_bytes", 0)))
                 last_cleanup = str(stats.get("last_cleanup_display", tr('未実行')))
-                self.cache_usage_label.setText(
-                    tr('{p0} / {p1}件（今回 +{p2}）', p0=self._format_bytes(used), p1=entries, p2=self._format_bytes(growth))
+                self._set_cache_usage_display(
+                    tr('{p0} / {p1}件（今回 +{p2}）', p0=self._format_bytes(used), p1=entries, p2=self._format_bytes(growth)),
+                    "\n".join((
+                        tr('最後の整理: {p0}', p0=last_cleanup),
+                        f"memory hit: {int(stats.get('memory_hit', 0))}",
+                        f"disk hit: {int(stats.get('disk_hit', 0))}",
+                        f"generated: {int(stats.get('generated', 0))}",
+                        f"disk saved: {int(stats.get('disk_saved', 0))}",
+                        f"prefetch skipped: {int(stats.get('prefetch_skipped', 0))}",
+                    )),
                 )
-                self.cache_usage_label.setToolTip(
-                    "\n".join(
-                        (
-                            tr('最後の整理: {p0}', p0=last_cleanup),
-                            f"memory hit: {int(stats.get('memory_hit', 0))}",
-                            f"disk hit: {int(stats.get('disk_hit', 0))}",
-                            f"generated: {int(stats.get('generated', 0))}",
-                            f"disk saved: {int(stats.get('disk_saved', 0))}",
-                            f"prefetch skipped: {int(stats.get('prefetch_skipped', 0))}",
-                        )
-                    )
-                )
-                return
-        try:
-            used = max(0, int(self._cache_usage_getter())) if self._cache_usage_getter else 0
-        except Exception:
-            self.cache_usage_label.setText(tr('取得できません'))
-            return
-        self.cache_usage_label.setText(self._format_bytes(used))
+            else:
+                self._set_cache_usage_display(self._format_bytes(max(0, int(result))))
+        except (TypeError, ValueError, OverflowError):
+            self._set_cache_usage_display(tr('取得できません'))
+
+    def _set_cache_usage_display(self, text: str, tooltip: str = "") -> None:
+        self._cache_usage_display = text, tooltip
+        if "browser" in self._built_tabs:
+            self.cache_usage_label.setText(text)
+            self.cache_usage_label.setToolTip(tooltip)
 
     def _report_save_error(self) -> bool:
         error = self.config.last_error

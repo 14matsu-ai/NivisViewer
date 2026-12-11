@@ -8,8 +8,10 @@ from PyInstaller.utils.hooks import (
 )
 
 from app.version import windows_version_info_text
+from app.bundled_tools import BUNDLED_SEVEN_ZIP
 from scripts.portable_build_policy import prepare_binaries
 from scripts.python_runtime_policy import require_supported_runtime, validate_release_dependencies
+from scripts.verify_portable_build import BUNDLED_SEVEN_ZIP_LICENSES
 
 require_supported_runtime(require_venv=True)
 
@@ -22,6 +24,13 @@ os.environ["PATH"] = os.pathsep.join([
     str(Path(os.environ["SystemRoot"]) / "System32"), os.environ["SystemRoot"],
 ])
 license_dir = Path(os.environ.get("NIVIS_LICENSES_DIR", root / "licenses"))
+bundled_license_data = (
+    [(str(root / BUNDLED_SEVEN_ZIP_LICENSES), BUNDLED_SEVEN_ZIP_LICENSES.as_posix())]
+    if license_dir.resolve() != (root / "licenses").resolve() else []
+)
+bundled_seven_zip = root / "vendor" / "7zip" / BUNDLED_SEVEN_ZIP.name
+if not bundled_seven_zip.is_file():
+    raise FileNotFoundError(bundled_seven_zip)
 version_file = Path(workpath) / "NivisViewer_version_info.txt"
 version_file.parent.mkdir(parents=True, exist_ok=True)
 version_file.write_text(windows_version_info_text(), encoding="utf-8")
@@ -40,7 +49,7 @@ a = Analysis(
     [str(root / "main.py")],
     pathex=[str(root)],
     binaries=pypdfium_binaries + jxl_binaries,
-    datas=pypdfium_data + jxl_data
+    datas=pypdfium_data + jxl_data + bundled_license_data
     + [
         (str(root / "LICENSE"), "."),
         (str(root / "PROJECT_LICENSE.md"), "."),
@@ -86,6 +95,8 @@ coll = COLLECT(
     exe,
     a.binaries,
     a.datas,
+    # Copy the standalone CLI verbatim, outside Python/Qt DLL dependency analysis.
+    [(BUNDLED_SEVEN_ZIP.as_posix(), str(bundled_seven_zip), "DATA")],
     strip=False,
     upx=False,
     upx_exclude=[],

@@ -4,16 +4,30 @@ from .i18n import tr
 
 from dataclasses import dataclass
 from enum import Enum
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
 from typing import Protocol, Sequence
 
 from natsort import natsorted
 
 
-EXTERNAL_ARCHIVE_EXTENSIONS = frozenset({".rar", ".cbr", ".7z", ".cb7"})
+SEVEN_ZIP_EXTENSIONS = frozenset({".7z", ".cb7"})
+EXTERNAL_ARCHIVE_EXTENSIONS = SEVEN_ZIP_EXTENSIONS | {".rar", ".cbr"}
+_SEVEN_ZIP_SIGNATURE = b"\x37\x7a\xbc\xaf\x27\x1c"
 MAX_ARCHIVE_ENTRIES = 100_000
 MAX_IMAGE_ENTRY_BYTES = 1024 * 1024 * 1024
+
+
+def has_seven_zip_signature(archive_path: str) -> bool:
+    """Identify a 7z container by its header within the 7z/CB7 listing path."""
+    path = Path(archive_path)
+    if path.suffix.casefold() not in SEVEN_ZIP_EXTENSIONS:
+        return False
+    try:
+        with path.open("rb") as stream:
+            return stream.read(len(_SEVEN_ZIP_SIGNATURE)) == _SEVEN_ZIP_SIGNATURE
+    except OSError:
+        return False
 
 
 class ArchiveErrorCode(str, Enum):

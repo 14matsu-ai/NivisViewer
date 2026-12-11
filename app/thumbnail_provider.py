@@ -1968,6 +1968,30 @@ class BrowserThumbnailProvider(QObject):
         )
         return stats
 
+    def prepare_settings_cache_statistics(self):
+        """Capture dialog counters on the GUI thread and detach the disk read."""
+        cache = self._disk_cache if self._disk_cache_enabled else None
+        with self._stats_lock:
+            session_start = (
+                self._session_start_disk_bytes if self._session_disk_baseline_initialized else None
+            )
+            counts = {
+                key: self._stats.get(key, 0)
+                for key in ("memory_hit", "disk_hit", "generated", "disk_saved", "prefetch_skipped")
+            }
+
+        def read(cancelled):
+            disk = cache.statistics_when_available(cancelled) if cache is not None else {}
+            return {
+                **counts, **disk,
+                "session_growth_bytes": (
+                    max(0, int(disk.get("usage_bytes", 0)) - session_start)
+                    if session_start is not None else 0
+                ),
+            }
+
+        return read
+
     def set_disk_cache_enabled(self, enabled: bool) -> None:
         normalized = bool(enabled)
         if normalized != self._disk_cache_enabled and self._disk_cache is not None:
@@ -2497,10 +2521,13 @@ class BrowserThumbnailProvider(QObject):
             # Capture before lookup, not on GUI delivery: pruning can commit
             # after the read validates but before its result reaches the owner.
             admission_revision = getattr(disk_cache, 'admission_revision', None)
-            with self._stats_lock:
-                if not self._session_disk_baseline_initialized:
-                    self._session_start_disk_bytes = disk_cache.usage_bytes()
-                    self._session_disk_baseline_initialized = True
+            if not self._session_disk_baseline_initialized:
+                # Disk contention must not hold the lock for GUI counter snapshots.
+                usage = disk_cache.usage_bytes()
+                with self._stats_lock:
+                    if not self._session_disk_baseline_initialized:
+                        self._session_start_disk_bytes = usage
+                        self._session_disk_baseline_initialized = True
             # Validation below is per requested item. Whole-cache maintenance
             # belongs to Browser's idle cleanup, never the first visible read.
             if isinstance(size, ThumbnailRenderSpec) and hasattr(

@@ -178,7 +178,12 @@ def test_browser_rules_manual_override_return_cache_and_delete(tmp_path, qapp):
         assert names() == ["1.jpg", "2.jpg", "10.jpg"]
         assert "<指定>" not in combo.currentText()
         menu = next(a.menu() for a in window.menuBar().actions() if a.text() == "お気に入り")
-        assert [a.text() for a in menu.actions()] == ["現在のフォルダを追加", "並び順変更指定…"]
+        assert [a.text() for a in menu.actions()] == [
+            "現在のフォルダを追加",
+            "現在のフォルダの画像フィルター…",
+            "フォルダ別画像フィルターの管理…",
+            "並び順変更指定…",
+        ]
     finally:
         window.close()
         qapp.processEvents()

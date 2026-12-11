@@ -102,7 +102,7 @@ try {
             $env:QT_QPA_PLATFORM = $PreviousQpa
         }
     }
-    $VerifyArguments = @("scripts\verify_portable_build.py", $BundleDir)
+    $VerifyArguments = @("-m", "scripts.verify_portable_build", $BundleDir)
     $RuntimeVersion = & $Python -c "import sys; print('.'.join(map(str, sys.version_info[:3])))"
     if ($LASTEXITCODE -ne 0) { throw "Cannot identify build runtime version." }
     $VerifyArguments += @("--expected-python", $RuntimeVersion.Trim(), "--native-report", (Join-Path $BuildDir "native-audit.json"))

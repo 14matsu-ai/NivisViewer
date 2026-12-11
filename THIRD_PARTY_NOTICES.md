@@ -251,8 +251,8 @@ AGPL本文は`licenses/ZipPlaFork/AGPL.txt`、正式通知は
 RAR／7z／CBR／CB7閲覧では、利用者環境のWindows関連付け、標準インストール先、PATH、または設定画面で指定されたWinRAR／7-Zipの認識済みCLIを任意で呼び出します。
 
 - WinRARはNivisViewerとは別の第三者ソフトウェアです。現在の配布物へWinRAR、UnRAR、RARのバイナリを同梱しません。
-- 7-ZipもNivisViewerとは別の第三者ソフトウェアです。現在の配布物へ7-Zipバイナリを同梱しません。
-- NivisViewerは両アプリを自動取得・自動インストールせず、未知の関連付けアプリを起動しません。
+- ポータブル版には公式 7-Zip Extra 26.06 から取得した未改変の `x64/7za.exe` を同梱します。主なライセンスは LGPL-2.1-or-later で、一部のコードには BSD 3-clause と BSD 2-clause が適用されます。Copyright (C) 1999-2026 Igor Pavlov. [7-Zip 公式配布元](https://www.7-zip.org/download.html)
+- 同梱のCLIは `.7z`／`.cb7` 用で、利用可能な外部CLIがない場合に使用します。ライセンス本文、著作権表示、対応する公式ソースアーカイブと入手案内は、配布物の `_internal/licenses/7-Zip/26.06/` に含まれます。[7-Zip 26.06 公式ソース](https://github.com/ip7z/7zip/releases/download/26.06/7z2606-src.tar.xz)
 
 動画サムネイルではWindows Shellを優先し、利用者が別途用意したFFmpegを任意で呼び出せます。NivisViewerはFFmpegを自動取得・自動インストールせず、現在の配布物へFFmpeg binaryを同梱しません。将来同梱する場合は、採用するbuildと含まれるcodecごとの公式ライセンスおよび再配布条件を改めて監査し、必要な文書を`licenses/`へ追加します。
 
@@ -262,7 +262,7 @@ RAR／7z／CBR／CB7閲覧では、利用者環境のWindows関連付け、標�
 
 frozen配布では、実際に含まれるPySide6／Qt DLLとplugin、shiboken6、Pillowのnative component、pypdfium2／PDFium native binary、PyInstaller bootloaderを監査対象にします。`scripts/collect_licenses.py`はインストール済みdistributionの正式なLICENSE／COPYING／NOTICE等だけを収集し、バージョンmanifestを生成します。自動収集結果は正式公開前に必ず人手で監査します。PyInstallerはビルドツールである一方、生成物にはbootloaderが含まれるためruntime componentとは区別して記録します。
 
-将来WinRAR、UnRAR、RAR、7-Zipのいずれかを同梱する配布形態へ変更する場合は、その時点の公式ライセンス、構成要素ごとの条件、著作権表示および再配布条件を改めて監査し、必要な文書を`licenses/`へ追加します。
+外部書庫用CLIの同梱内容を変更する場合は、その版の公式ライセンス、構成要素ごとの条件、著作権表示および再配布条件を確認し、必要な文書を`licenses/`へ追加します。
 
 ## Original ZipPla 1.7.2.9 Browser thumbnail residency
 

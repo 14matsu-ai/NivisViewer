@@ -904,6 +904,7 @@ def test_four_density_profiles_keep_selection_with_minimal_scroll(
     tmp_path, qapp
 ):
     window = make_window(tmp_path, qapp)
+    window.config.apply({"browser_thumbnail_arrangement": "left"})
     items = [
         make_item(tmp_path / "一覧" / f"book {index:03d}.jpg", BrowserItemKind.IMAGE)
         for index in range(100)
@@ -956,6 +957,7 @@ def test_same_thumbnail_bucket_reuses_generation(tmp_path, qapp):
 
 def test_ratio_and_crop_changes_use_2d_cache_generation(tmp_path, qapp):
     window = make_window(tmp_path, qapp)
+    window.config.apply({"browser_thumbnail_arrangement": "left"})
     initial_generation = window.thumbnail_provider.generation
     initial_height = window.list_view.gridSize().height()
 

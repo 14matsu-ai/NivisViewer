@@ -766,6 +766,8 @@ def test_cache_usage_layout_keeps_one_row_and_has_no_manual_cleanup(
     tmp_path: Path,
     qapp: QApplication,
 ) -> None:
+    from tests.test_application_controller import wait_until
+
     dialog = SettingsDialog(
         make_config(tmp_path),
         cache_statistics_getter=lambda: {
@@ -800,7 +802,7 @@ def test_cache_usage_layout_keeps_one_row_and_has_no_manual_cleanup(
         < dialog.clear_cache_button.geometry().left()
     )
     assert dialog.clear_cache_button.isVisible()
-    assert "最後の整理:" in dialog.cache_usage_label.toolTip()
+    assert wait_until(qapp, lambda: "最後の整理:" in dialog.cache_usage_label.toolTip())
     dialog.reject()
 
 
@@ -808,6 +810,8 @@ def test_cache_clear_request_reaches_disk_cache(
     tmp_path: Path,
     qapp: QApplication,
 ) -> None:
+    from tests.test_application_controller import wait_until
+
     source = tmp_path / "page.jpg"
     with Image.new("RGB", (16, 24), "white") as image:
         image.save(source)
@@ -829,13 +833,18 @@ def test_cache_clear_request_reaches_disk_cache(
     )
     dialog = SettingsDialog(
         make_config(tmp_path),
-        cache_usage_getter=provider.disk_cache_usage_bytes,
+        prepare_cache_statistics=provider.prepare_settings_cache_statistics,
+        defer_tabs=True,
     )
     dialog.cache_clear_requested.connect(provider.clear_all_caches_async)
+    provider.cache_cleared.connect(dialog.refresh_cache_usage)
+    dialog.show()
+    dialog.tabs.setCurrentIndex(1)
+    assert wait_until(qapp, lambda: "1件" in dialog.cache_usage_label.text())
 
     dialog.request_cache_clear(confirm=False)
     assert provider.wait_for_done(2000)
-    qapp.processEvents()
+    assert wait_until(qapp, lambda: "0件" in dialog.cache_usage_label.text())
 
     assert provider.disk_cache_usage_bytes() == 0
     provider.close()

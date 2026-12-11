@@ -10,6 +10,19 @@ import importlib.util
 import zipfile
 from pathlib import Path
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.bundled_tools import BUNDLED_SEVEN_ZIP
+
+
+BUNDLED_SEVEN_ZIP_LICENSES = Path("licenses/7-Zip/26.06")
+_BUNDLED_SEVEN_ZIP_HASHES = {
+    BUNDLED_SEVEN_ZIP: "dd3757f31c97e33776f2590317d4fb12f2da075db3dbb1e3f94d0f2a01d84ffa",
+    BUNDLED_SEVEN_ZIP_LICENSES / "License.txt": "39d2187b942cc88818dd959e53c6b7dddd152097a42061467c4d56050168d646",
+    BUNDLED_SEVEN_ZIP_LICENSES / "LGPL-2.1.txt": "1e7e6bae5a5bde32f1ae5a7c37a082d1ab03cf89354f7f936ac40be9e39a6531",
+    BUNDLED_SEVEN_ZIP_LICENSES / "7z2606-src.tar.xz": "a4e374c8f864f51df48c2cfd0e1413ec3b2ea030deae852d6a655402ebb61ac4",
+}
 
 REQUIRED = (
     "NivisViewer.exe",
@@ -32,6 +45,12 @@ FORBIDDEN_EXECUTABLES = {
     "rar.exe",
     "7z.exe",
     "7zz.exe",
+    "7zr.exe",
+    "7z.dll",
+    "7za.dll",
+    "7zxa.dll",
+    "7-zipfar.dll",
+    "7-zipfar64.dll",
     "ffmpeg.exe",
     "ffprobe.exe",
 }
@@ -139,6 +158,23 @@ def verify(bundle: Path, smoke_result: Path | None = None) -> list[str]:
     for name in FORBIDDEN_EXECUTABLES:
         if name in lower_names:
             errors.append(f"external executable must not be bundled: {name}")
+    resources = bundle / "_internal"
+    bundled_executable = resources / BUNDLED_SEVEN_ZIP
+    for path in paths:
+        if path.name.casefold() == "7za.exe" and path != bundled_executable:
+            errors.append(f"unexpected 7za.exe location: {path.relative_to(bundle)}")
+    for relative, expected_hash in _BUNDLED_SEVEN_ZIP_HASHES.items():
+        path = resources / relative
+        if not path.is_file():
+            errors.append(f"missing: {path.relative_to(bundle)}")
+            continue
+        with path.open("rb") as source_file:
+            actual_hash = hashlib.file_digest(source_file, "sha256").hexdigest()
+        if actual_hash != expected_hash:
+            errors.append(f"7-Zip SHA-256 mismatch: {path.relative_to(bundle)}")
+    sources = resources / BUNDLED_SEVEN_ZIP_LICENSES / "SOURCES.txt"
+    if not sources.is_file():
+        errors.append(f"missing: {sources.relative_to(bundle)}")
     if not any(path.name.casefold() == "qwindows.dll" for path in paths):
         errors.append("Qt Windows platform plugin not found")
     if not any(

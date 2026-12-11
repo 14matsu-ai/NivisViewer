@@ -1194,7 +1194,9 @@ def test_sort_and_density_preserve_multiple_selection_and_thumbnail_cache(
     folder = tmp_path / "複数選択"
     for index in range(1, 13):
         write_image(folder / f"book{index}.jpg")
-    window = BrowserWindow(config_manager=make_config(tmp_path, folder))
+    config = make_config(tmp_path, folder)
+    config.apply({"browser_thumbnail_arrangement": "left"})
+    window = BrowserWindow(config_manager=config)
     finish_scan(window, qapp)
     selection_model = window.list_view.selectionModel()
     selected_names = {"book2.jpg", "book10.jpg"}

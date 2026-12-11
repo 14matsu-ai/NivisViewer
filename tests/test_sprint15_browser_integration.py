@@ -101,6 +101,7 @@ def test_custom_spacing_and_padding_preserve_selection_anchor_and_generation(
     qapp,
 ) -> None:
     window, store, _folder = make_window(tmp_path, qapp, count=80)
+    window.config.apply({"browser_thumbnail_arrangement": "left"})
     selection = window.list_view.selectionModel()
     first = window.item_model.index(28, 0)
     current = window.item_model.index(36, 0)

@@ -34,7 +34,7 @@ The viewer can still read files from a read-only location, but settings, history
 
 A second launch, including repeated Open commands from Explorer, is safely forwarded to an existing process for the same user and portable folder. A copy in a different location is a separate instance. If the portable folder moves, register the Windows file associations again because the executable path changes.
 
-Windows integration is enabled only when the user explicitly registers it in Settings. It adds “Open with” and default-app candidates, but does not force a change to Windows defaults or UserChoice. WinRAR and 7-Zip are not bundled. pypdfium2/PDFium is included in the portable edition.
+Windows integration is enabled only when the user explicitly registers it in Settings. It adds “Open with” and default-app candidates, but does not force a change to Windows defaults or UserChoice. The portable edition includes pypdfium2/PDFium and the 7-Zip Extra x64 CLI.
 
 The application is not code-signed, so Windows SmartScreen may warn about a downloaded release. For bug reports, copy diagnostic information from Viewer → Help. Logs are stored in `data\logs\NivisViewer.log` and are not sent anywhere automatically.
 
@@ -45,7 +45,7 @@ The application is not code-signed, so Windows SmartScreen may warn about a down
 - Single images (supported images in the parent folder are opened as a book)
 - ZIP / CBZ
 - RAR / CBR (using WinRAR or 7-Zip installed by the user)
-- 7z / CB7 (using a supported WinRAR CLI configuration or 7-Zip installed by the user)
+- 7z / CB7 (using a compatible external CLI or the portable edition's bundled `7za.exe`)
 - PDF (using pypdfium2 v5 / PDFium)
 - Images: JPEG, PNG, WebP, AVIF, JPEG XL (JXL), BMP, GIF, TIFF, ICO, PSD, PSB, KRA, ORA, CLIP, XCF, AI, SVG
   - Animated GIF / WebP / PNG (APNG) play in the Viewer, including spreads and rotation (the magnifier and Browser thumbnails show the first frame)
@@ -60,7 +60,7 @@ without it these files fail instead of displaying an approximation.
 
 For RAR/7z/CBR/CB7, the viewer selects a recognized external CLI from Windows file associations, standard installation locations, PATH, or the WinRAR/7-Zip path configured in Settings → Archives. If an installed WinRAR includes a supported official console CLI, an additional 7-Zip installation is not needed just for RAR/CBR viewing. Unknown file-association applications are never launched or passed to ShellExecute.
 
-NivisViewer does not download or install WinRAR or 7-Zip automatically, and neither binary is bundled. The currently verified WinRAR console CLI supports RAR only. If it cannot extract 7z/CB7 to stdout, the format is safely reported as `unsupported_archive`; one fallback is attempted only when 7-Zip is available.
+For 7z/CB7, the portable edition tries external tools in the existing configured order. If none is available or supports the format, it uses the bundled `7za.exe`. The license texts and matching source are in `_internal/licenses/7-Zip/` in the portable package. [Official 7-Zip 26.06 source](https://github.com/ip7z/7zip/releases/download/26.06/7z2606-src.tar.xz)
 
 Password-protected archives and PDFs can be detected, but password entry is not supported. For split RAR archives, ordinary `.rar` files and the first `.part1.rar` are candidates; later `.part2.rar` parts and `.r00` files are excluded from the book list. Split 7z files such as `.7z.001` are not officially supported. Solid archives retrieve only the requested page, so jumping to a later page may be slow.
 

@@ -45,6 +45,7 @@ from .viewer_canvas_pointer import (
     ViewerCanvasPointerController,
     ViewerCanvasPointerState,
 )
+from .viewer_filter_render import ViewerFilterProjection
 from .viewer_render import (
     ViewerRenderKey,
     ViewerRenderResult,
@@ -376,6 +377,11 @@ class ViewerWidget(QWidget):
         self._render_generation = 0
         self._render_pool = QThreadPool(self)
         self._render_pool.setMaxThreadCount(1)
+        self.image_filter_projection = ViewerFilterProjection(self, self._render_pool)
+        self._filter_notice_text = ""
+        self._filter_notice_timer = QTimer(self)
+        self._filter_notice_timer.setSingleShot(True)
+        self._filter_notice_timer.timeout.connect(self._clear_filter_notice)
         self._render_coordinator = image_work_coordinator
         self._render_pending: dict[ViewerRenderKey, int] = {}
         self._render_tasks: set[ViewerRenderTask] = set()
@@ -1373,8 +1379,31 @@ class ViewerWidget(QWidget):
                 parts.append("loading")
         return " + ".join(parts)
 
+    def show_filter_notice(self, message: str, duration_ms: int) -> None:
+        self._filter_notice_text = message
+        self._filter_notice_timer.start(duration_ms)
+        self.update()
+
+    def _clear_filter_notice(self) -> None:
+        self._filter_notice_text = ""
+        self.update()
+
+    def _draw_filter_notice(self, painter: QPainter) -> None:
+        if not self._filter_notice_text:
+            return
+        metrics = painter.fontMetrics()
+        text = metrics.elidedText(self._filter_notice_text, Qt.TextElideMode.ElideRight, max(30, self.width() - 48))
+        rect = QRect(12, 12, metrics.horizontalAdvance(text) + 20, metrics.height() + 12)
+        painter.save()
+        painter.fillRect(rect, QColor(24, 24, 24, 210))
+        painter.setPen(Qt.GlobalColor.white)
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+        painter.restore()
+
     def paintEvent(self, event) -> None:  # type: ignore[override]
         painter = QPainter(self)
+        projection = self.image_filter_projection
+        projection.begin_paint(magnifier=self.magnifier_active)
         painter.fillRect(self.rect(), self.background_color)
         # Runtime-prepared frames already own their exact resampling algorithm.
         # This hint is only a safety net for subpixel DPR rounding and legacy
@@ -1399,6 +1428,8 @@ class ViewerWidget(QWidget):
                 message,
             )
             self._draw_gesture_trail(painter)
+            self._draw_filter_notice(painter)
+            projection.finish_paint()
             return
 
         layout = self._layout_for_current_images()
@@ -1451,6 +1482,7 @@ class ViewerWidget(QWidget):
                 )
             pixmap = self._pixmap_for_paint(image, rect)
             if pixmap is not None:
+                corrected = projection.select(("page", slot, image.image_id), pixmap)
                 natural_size = pixmap.deviceIndependentSize()
                 exact_runtime_artifact = (
                     self._direct_display_mode
@@ -1458,7 +1490,12 @@ class ViewerWidget(QWidget):
                     and abs(natural_size.width() - rect.width()) <= 0.51
                     and abs(natural_size.height() - rect.height()) <= 0.51
                 )
-                if exact_runtime_artifact:
+                if corrected is not None:
+                    if exact_runtime_artifact and corrected.size() == pixmap.size():
+                        painter.drawImage(rect.topLeft(), corrected)
+                    else:
+                        painter.drawImage(rect, corrected)
+                elif exact_runtime_artifact:
                     # The book runtime already produced exact physical pixels
                     # and attached the matching DPR.  Point-form drawing keeps
                     # that artifact at its natural device-independent size,
@@ -1481,6 +1518,7 @@ class ViewerWidget(QWidget):
             self._retain_animation_display_slots(animated_slots)
         self._magnifier_animation_deadline = None
         self._draw_magnifier(painter, now)
+        projection.finish_paint()
         if self._magnifier_animation_deadline is not None:
             animation_deadline = (
                 self._magnifier_animation_deadline
@@ -1493,6 +1531,7 @@ class ViewerWidget(QWidget):
             delay = max(_ANIMATION_MIN_REPAINT_SECONDS, animation_deadline - now)
             self._animation_timer.start(max(1, round(delay * 1000)))
         self._draw_gesture_trail(painter)
+        self._draw_filter_notice(painter)
         if painted_image_ids and self._content_paint_ack_pending:
             painted_ids = tuple(painted_image_ids)
             self._content_paint_ack_pending = False
@@ -1526,6 +1565,11 @@ class ViewerWidget(QWidget):
         frame, exact = display.frame_for_paint(animation, key, now)
         if frame is None:
             return False, exact
+        corrected = self.image_filter_projection.select(
+            ("animation", slot, key), frame, animated=True,
+        )
+        if corrected is not None:
+            frame = corrected
         natural = frame.deviceIndependentSize()
         if abs(natural.width() - rect.width()) <= 0.51 and abs(natural.height() - rect.height()) <= 0.51:
             painter.drawImage(rect.topLeft(), frame)
@@ -3090,15 +3134,19 @@ class ViewerWidget(QWidget):
         return True
 
     def shutdown_rendering(self, msecs: int = 5000) -> bool:
+        deadline = monotonic() + max(0, msecs) / 1000
+        self.image_filter_projection.close()
+        self._filter_notice_timer.stop()
+        self._clear_filter_notice()
         self._resize_render_timer.stop()
         self._animation_timer.stop()
         self.cancel_magnifier()
         self._magnifier_artifact_cache.clear()
         self._invalidate_render_requests(clear_cache=True)
-        if self._render_coordinator is not None:
-            return self._wait_for_owned_render_tasks(msecs)
+        if self._render_coordinator is not None and not self._wait_for_owned_render_tasks(msecs):
+            return False
         self._render_pool.clear()
-        return self._render_pool.waitForDone(max(0, int(msecs)))
+        return self._render_pool.waitForDone(max(0, round((deadline - monotonic()) * 1000)))
 
     def closeEvent(self, event: QCloseEvent) -> None:  # type: ignore[override]
         self.shutdown_rendering()
@@ -3609,7 +3657,11 @@ class ViewerWidget(QWidget):
                         image_id, self._magnifier_spread_keys.get(image_id), now,
                     )
                     self._merge_magnifier_deadline(deadline)
-                    if frame is not None:
+                    source = frame if frame is not None else pixmap
+                    corrected = self._magnifier_filtered(image_id, source, animated=frame is not None)
+                    if corrected is not None:
+                        painter.drawImage(QRectF(origin, source.deviceIndependentSize()), corrected)
+                    elif frame is not None:
                         painter.drawImage(origin, frame)
                     else:
                         painter.drawPixmap(origin, pixmap)
@@ -3625,8 +3677,10 @@ class ViewerWidget(QWidget):
                 self._magnifier_source_image_id, self._magnifier_key, now,
             )
             self._merge_magnifier_deadline(deadline)
+            source = frame if frame is not None else self._magnifier_pixmap
+            corrected = self._magnifier_filtered(self._magnifier_source_image_id, source, animated=frame is not None)
             self._draw_single_magnifier_page(
-                painter, frame if frame is not None else self._magnifier_pixmap, normalized,
+                painter, corrected if corrected is not None else source, normalized,
             )
             self._draw_magnifier_animation_notice(painter, [self._magnifier_source_image_id])
             return
@@ -3639,6 +3693,12 @@ class ViewerWidget(QWidget):
             pen.setWidth(2)
             painter.setPen(pen)
             painter.drawRect(self._magnifier_selection_rect.adjusted(0, 0, -1, -1))
+
+    def _magnifier_filtered(self, image_id, source, *, animated=False):
+        key = self._magnifier_spread_keys.get(image_id) or self._magnifier_key
+        return self.image_filter_projection.select(
+            ("magnifier", image_id, key), source, magnifier=True, animated=animated,
+        )
 
     def _draw_magnifier_animation_notice(
         self,
@@ -3783,13 +3843,18 @@ class ViewerWidget(QWidget):
                     visible = target.intersected(QRectF(self.rect()))
                     if visible.isEmpty():
                         continue
-                    source = QRectF((visible.x() - target.x()) / target.width() * pixmap.width(),
-                                    (visible.y() - target.y()) / target.height() * pixmap.height(),
-                                    visible.width() / target.width() * pixmap.width(),
-                                    visible.height() / target.height() * pixmap.height())
+                    corrected = self._magnifier_filtered(image_id, pixmap)
+                    image = corrected if corrected is not None else pixmap
+                    source = QRectF((visible.x() - target.x()) / target.width() * image.width(),
+                                    (visible.y() - target.y()) / target.height() * image.height(),
+                                    visible.width() / target.width() * image.width(),
+                                    visible.height() / target.height() * image.height())
                     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform,
                                           image_id in self._pdf_loupe_ready)
-                    painter.drawPixmap(visible, pixmap, source)
+                    if corrected is not None:
+                        painter.drawImage(visible, corrected, source)
+                    else:
+                        painter.drawPixmap(visible, pixmap, source)
         else:
             normalized = self._magnifier_source_normalized
             image_id = self._magnifier_source_image_id
@@ -3797,7 +3862,8 @@ class ViewerWidget(QWidget):
                 pixmap = self._pdf_loupe_ready.get(image_id, self._pdf_loupe_fallbacks[image_id])
                 painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform,
                                       image_id in self._pdf_loupe_ready)
-                self._draw_single_magnifier_page(painter, pixmap, normalized)
+                corrected = self._magnifier_filtered(image_id, pixmap)
+                self._draw_single_magnifier_page(painter, corrected if corrected is not None else pixmap, normalized)
         painter.restore()
 
     def _draw_gesture_trail(self, painter: QPainter) -> None:

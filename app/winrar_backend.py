@@ -10,7 +10,9 @@ from .archive_backend import (
     ArchiveListing,
     MAX_ARCHIVE_ENTRIES,
     MAX_IMAGE_ENTRY_BYTES,
+    has_seven_zip_signature,
 )
+from .seven_zip_process import _is_cancelled
 from .winrar_locator import WinRARInfo, WinRARLocator
 from .winrar_parser import parse_winrar_bare_listing
 from .winrar_process import WinRARProcessResult, WinRARProcessRunner
@@ -68,6 +70,14 @@ class WinRARBackend:
         cancel_token=None,
     ) -> ArchiveListing:
         target = self._archive_path(archive_path)
+        if _is_cancelled(cancel_token):
+            raise ArchiveBackendError(ArchiveErrorCode.PROCESS_CANCELLED)
+        if has_seven_zip_signature(target):
+            # The locator supplies only UnRAR.exe or Rar.exe to this backend.
+            raise ArchiveBackendError(
+                ArchiveErrorCode.UNSUPPORTED_ARCHIVE,
+                debug_message="The RAR console CLI cannot list 7z containers",
+            )
         result = self._run(
             ["lb", "-scfr", "--", target],
             cancel_token=cancel_token,

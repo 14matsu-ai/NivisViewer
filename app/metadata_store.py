@@ -73,6 +73,7 @@ class _PendingProgress:
 class MetadataStore(QObject):
     history_changed = Signal()
     bookmarks_changed = Signal()
+    folder_favorites_removed = Signal(object)
     metadata_changed = Signal(str)
     folder_cover_changed = Signal(str)
 
@@ -339,25 +340,32 @@ class MetadataStore(QObject):
             self.bookmarks_changed.emit()
 
     def remove_browser_bookmark(self, path: str) -> None:
-        changed = False
         with self._lock:
             if not self._available:
                 return
             try:
-                cursor = self._connection.execute(
+                removed = self._connection.execute(
                     """
                     DELETE FROM browser_bookmarks
                      WHERE library_item_id = (
                         SELECT id FROM library_items WHERE normalized_path = ?
                      )
+                    RETURNING item_type
                     """,
                     (self.normalize_path(path),),
+                ).fetchone()
+                unlisted = (
+                    self._unlisted_folder_favorites((path,))
+                    if removed and removed[0] == "folder" else ()
                 )
                 self._connection.commit()
-                changed = cursor.rowcount > 0
             except sqlite3.DatabaseError as exc:
+                self._connection.rollback()
                 self._disable(exc)
-        if changed:
+                return
+        if removed:
+            if unlisted:
+                self.folder_favorites_removed.emit(unlisted)
             self.bookmarks_changed.emit()
 
     def is_browser_bookmarked(self, path: str) -> bool:
@@ -428,17 +436,45 @@ class MetadataStore(QObject):
                 self._disable(exc)
                 return [(1, tr("フォルダ"))]
 
-    def _favorite_write(self, sql, values=(), *, notify_bookmarks=True) -> bool:
+    def _unlisted_folder_favorites(self, paths: Iterable[str]) -> tuple[str, ...]:
+        """Find affected paths that no longer occur in any active group."""
+        unlisted = []
+        for path in paths:
+            row = self._connection.execute(
+                """
+                SELECT i.display_path FROM library_items i
+                 WHERE i.normalized_path = ?
+                   AND NOT EXISTS (
+                       SELECT 1 FROM browser_bookmarks b
+                       JOIN favorite_groups g ON g.id = 1 AND g.active = 1
+                        WHERE b.library_item_id = i.id AND b.item_type = 'folder'
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM grouped_favorites f
+                       JOIN favorite_groups g ON g.id = f.group_id AND g.active = 1
+                        WHERE f.library_item_id = i.id
+                   )
+                """,
+                (self.normalize_path(path),),
+            ).fetchone()
+            if row is not None:
+                unlisted.append(str(row[0]))
+        return tuple(unlisted)
+
+    def _favorite_write(self, sql, values=(), *, notify_bookmarks=True, removed_paths=()) -> bool:
         with self._lock:
             if not self._available:
                 return False
             try:
                 cursor = self._connection.execute(sql, values)
+                unlisted = self._unlisted_folder_favorites(removed_paths) if cursor.rowcount and removed_paths else ()
                 self._connection.commit()
             except sqlite3.DatabaseError as exc:
                 self._connection.rollback()
                 self._disable(exc)
                 return False
+        if unlisted:
+            self.folder_favorites_removed.emit(unlisted)
         if cursor.rowcount and notify_bookmarks:
             self.bookmarks_changed.emit()
         return cursor.rowcount > 0
@@ -462,13 +498,17 @@ class MetadataStore(QObject):
             groups = self.list_favorite_groups()
             if len(groups) <= 1 or group_id not in {key for key, _ in groups}:
                 return False
+            removed_paths = tuple(entry.path for entry in self.list_group_favorites(group_id))
             if not self._available:
                 return False
             try:
                 if group_id == 1:
                     self._connection.execute("DELETE FROM browser_bookmarks WHERE item_type = 'folder'")
                 self._connection.execute("DELETE FROM grouped_favorites WHERE group_id = ?", (group_id,))
-                return self._favorite_write("UPDATE favorite_groups SET active = 0 WHERE id = ?", (group_id,))
+                return self._favorite_write(
+                    "UPDATE favorite_groups SET active = 0 WHERE id = ?", (group_id,),
+                    removed_paths=removed_paths,
+                )
             except sqlite3.DatabaseError as exc:
                 self._connection.rollback()
                 self._disable(exc)
@@ -519,6 +559,7 @@ class MetadataStore(QObject):
             "DELETE FROM grouped_favorites WHERE group_id = ? AND library_item_id = "
             "(SELECT id FROM library_items WHERE normalized_path = ?)",
             (group_id, self.normalize_path(path)),
+            removed_paths=(path,),
         )
 
     def rename_group_favorite(self, group_id: int, path: str, label: str) -> bool:
@@ -567,13 +608,11 @@ class MetadataStore(QObject):
         return self.is_browser_bookmarked(path)
 
     def remove_folder_bookmark(self, path: str) -> bool:
-        if not any(
-            self.normalize_path(entry.path) == self.normalize_path(path)
-            for entry in self.list_folder_bookmarks()
-        ):
-            return False
-        self.remove_browser_bookmark(path)
-        return True
+        return self._favorite_write(
+            "DELETE FROM browser_bookmarks WHERE item_type = 'folder' AND library_item_id = "
+            "(SELECT id FROM library_items WHERE normalized_path = ?)",
+            (self.normalize_path(path),), removed_paths=(path,),
+        )
 
     def rename_bookmark_label(self, path: str, label: str) -> bool:
         normalized_label = str(label).strip()

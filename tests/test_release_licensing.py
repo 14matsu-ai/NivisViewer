@@ -8,9 +8,10 @@ from types import SimpleNamespace
 import pytest
 
 from app.diagnostics_dialog import DiagnosticsDialog
+from app.bundled_tools import BUNDLED_SEVEN_ZIP
 from app.version import COPYRIGHT, LICENSE_IDENTIFIER, windows_version_info_text
 from scripts import collect_licenses as collector
-from scripts.verify_portable_build import verify
+from scripts.verify_portable_build import BUNDLED_SEVEN_ZIP_LICENSES, verify
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -174,3 +175,29 @@ def test_missing_wheel_license_uses_exact_upstream_supplement(tmp_path, monkeypa
 def test_external_tools_cannot_silently_enter_portable_bundle(tmp_path, executable):
     (tmp_path / executable).write_bytes(b"fixture, not executable")
     assert any(executable.casefold() in error for error in verify(tmp_path))
+
+
+def test_portable_verifier_requires_exact_7zip_binary_and_license_materials(tmp_path):
+    internal = tmp_path / "_internal"
+    executable = internal / BUNDLED_SEVEN_ZIP
+    executable.parent.mkdir(parents=True)
+    shutil.copyfile(ROOT / "vendor/7zip" / executable.name, executable)
+    licenses = internal / BUNDLED_SEVEN_ZIP_LICENSES
+    licenses.parent.mkdir(parents=True)
+    shutil.copytree(ROOT / BUNDLED_SEVEN_ZIP_LICENSES, licenses)
+
+    assert not any("7-zip" in error.lower() or "7za" in error for error in verify(tmp_path))
+
+    unexpected = tmp_path / executable.name
+    shutil.copyfile(executable, unexpected)
+    executable.write_bytes(b"wrong executable")
+    (licenses / "LGPL-2.1.txt").unlink()
+    (licenses / "License.txt").write_bytes(b"wrong license")
+    (licenses / "7z2606-src.tar.xz").unlink()
+    (licenses / "SOURCES.txt").unlink()
+    errors = verify(tmp_path)
+    assert "unexpected 7za.exe location: 7za.exe" in errors
+    assert f"7-Zip SHA-256 mismatch: {executable.relative_to(tmp_path)}" in errors
+    assert f"7-Zip SHA-256 mismatch: {(licenses / 'License.txt').relative_to(tmp_path)}" in errors
+    for name in ("LGPL-2.1.txt", "7z2606-src.tar.xz", "SOURCES.txt"):
+        assert f"missing: {(licenses / name).relative_to(tmp_path)}" in errors

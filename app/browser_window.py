@@ -173,8 +173,8 @@ from .browser_image_detail import (
 from .browser_thumbnail_scheduler import (
     ThumbnailPriority,
     build_thumbnail_request_plan,
-    calculate_grid_visible_range,
 )
+from .browser_thumbnail_grid import normalize_thumbnail_arrangement
 from .browser_visibility import BrowserVisibilityPolicy
 from .browser_folder_snapshot_cache import (
     DEFAULT_MAX_ENTRIES,
@@ -217,6 +217,8 @@ from .favorite_item_delegate import FavoriteItemDelegate, HistoryItemDelegate
 from .favorite_row_metrics import FavoriteRowMetrics
 from .folder_bookmark_model import FolderBookmarkModel
 from .favorite_tabs import FavoriteTabs
+from .viewer_filter_panel import edit_favorite_folder_filter
+from .viewer_image_filters import remove_folder_filter_rules, save_folder_filter_changes
 from .sidebar_history_view import SidebarHistoryView
 from .folder_tree_sync import FolderTreeSyncController
 from .folder_tree_model import FolderTreeModel
@@ -614,6 +616,7 @@ class BrowserWindow(QMainWindow):
         self.metadata_store = metadata_store
         if metadata_store is not None:
             metadata_store.folder_cover_changed.connect(self._on_folder_cover_changed)
+            metadata_store.folder_favorites_removed.connect(self._on_folder_favorites_removed)
         self._open_path_handler = open_path_handler
         self._affected_viewers_handler = affected_viewers_handler
         self._close_affected_viewers_handler = close_affected_viewers_handler
@@ -893,6 +896,9 @@ class BrowserWindow(QMainWindow):
         )
         self.browser_thumbnail_display_mode = str(
             self.settings.get("browser_thumbnail_display_mode", "fit")
+        )
+        self.browser_thumbnail_arrangement = normalize_thumbnail_arrangement(
+            self.settings.get("browser_thumbnail_arrangement")
         )
         self.browser_folder_fallback_background = str(
             self.settings.get("browser_folder_fallback_background", "auto")
@@ -1843,19 +1849,7 @@ class BrowserWindow(QMainWindow):
             return 0
         if count <= 40:
             return count
-        viewport = self.list_view.viewport()
-        grid = self.list_view.gridSize()
-        visible_range = calculate_grid_visible_range(
-            row_count=count,
-            # IconMode wraps at an exact grid-width boundary. Include that
-            # strict edge in the existing range calculation so newly chosen
-            # item gaps cannot demote the actual first visible row.
-            viewport_width=max(1, viewport.width() - 1),
-            viewport_height=viewport.height(),
-            grid_width=grid.width(),
-            grid_height=grid.height(),
-            vertical_offset=0,
-        )
+        visible_range = self.list_view.thumbnail_visible_rows(count, scroll=0)
         if visible_range is None:
             return min(count, 1)
         plan = build_thumbnail_request_plan(
@@ -1876,16 +1870,8 @@ class BrowserWindow(QMainWindow):
         count = len(items)
         if count <= 40:
             return count
-        viewport = self.list_view.viewport()
-        grid = self.list_view.gridSize()
-        visible_range = calculate_grid_visible_range(
-            row_count=count,
-            viewport_width=max(1, viewport.width() - 1),
-            viewport_height=viewport.height(),
-            grid_width=grid.width(),
-            grid_height=grid.height(),
-            vertical_offset=max(0, int(location.vertical_scroll)),
-        )
+        scroll = max(0, int(location.vertical_scroll))
+        visible_range = self.list_view.thumbnail_visible_rows(count, scroll=scroll)
         target = self._initial_scan_item_count(count)
         if visible_range is not None:
             target = max(target, visible_range[1] + 1)
@@ -1898,14 +1884,7 @@ class BrowserWindow(QMainWindow):
             # the saved filtered viewport without materializing every row.
             filtered_matches = [filter_state.matches(item) for item in items]
             filtered_count = sum(filtered_matches)
-            filtered_range = calculate_grid_visible_range(
-                row_count=filtered_count,
-                viewport_width=max(1, viewport.width() - 1),
-                viewport_height=viewport.height(),
-                grid_width=grid.width(),
-                grid_height=grid.height(),
-                vertical_offset=max(0, int(location.vertical_scroll)),
-            )
+            filtered_range = self.list_view.thumbnail_visible_rows(filtered_count, scroll=scroll)
             if filtered_range is not None:
                 required_filtered_row = filtered_range[1]
                 matched_rows = 0
@@ -4505,6 +4484,9 @@ class BrowserWindow(QMainWindow):
         if self.metadata_store is not None:
             self.metadata_store.remove_browser_bookmark(str(path))
 
+    def _on_folder_favorites_removed(self, paths: tuple[str, ...]) -> None:
+        remove_folder_filter_rules(self.config, paths)
+
     def add_current_folder_bookmark(self) -> None:
         if self.current_path is None or self.metadata_store is None:
             return
@@ -4512,6 +4494,20 @@ class BrowserWindow(QMainWindow):
             self._show_temporary_status(tr('現在のフォルダをお気に入りへ追加しました'))
         else:
             self._show_temporary_status(tr('このフォルダは登録済みです'))
+
+    def edit_current_folder_filter(self) -> None:
+        if self.current_path is not None and not self._shutdown_prepared:
+            edit_favorite_folder_filter(self, self.config, self.current_path)
+
+    def manage_folder_filters(self) -> None:
+        from .folder_filter_dialog import FolderFilterDialog
+
+        dialog = FolderFilterDialog(self.config, self.current_path, self)
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                save_folder_filter_changes(self.config, dialog.changes())
+        finally:
+            dialog.deleteLater()
 
     def add_selected_folder_bookmark(self) -> bool:
         item = self.item_model.item_at(self.list_view.currentIndex())
@@ -5436,6 +5432,11 @@ class BrowserWindow(QMainWindow):
                 "browser_filename_padding_y",
             }.intersection(changed)
         )
+        arrangement_changed = "browser_thumbnail_arrangement" in changed
+        if arrangement_changed:
+            self.browser_thumbnail_arrangement = normalize_thumbnail_arrangement(
+                changed["browser_thumbnail_arrangement"]
+            )
         if geometry_changed:
             self._apply_list_view_geometry()
         elif {
@@ -5449,6 +5450,8 @@ class BrowserWindow(QMainWindow):
                 show_filename_extension=self.browser_filename_show_extension,
             )
             self.list_view.viewport().update()
+        if arrangement_changed and not geometry_changed:
+            self._apply_thumbnail_grid_placement()
 
         if list_changed:
             self._sync_browser_controls()
@@ -6308,12 +6311,23 @@ class BrowserWindow(QMainWindow):
             **self._browser_overlay_delegate_options(),
         )
         self.list_view.setIconSize(QSize(self.thumbnail_size, self.thumbnail_size))
-        self.list_view.setGridSize(self.item_delegate.grid_metrics.grid_size)
-        self.list_view.setSpacing(0)  # Inter-item gaps belong to grid_size.
+        self._apply_thumbnail_grid_placement()
         self.list_view.setWordWrap(
             self.item_delegate.grid_metrics.title_lines > 1
         )
         self.list_view.viewport().update()
+
+    def _apply_thumbnail_grid_placement(self) -> None:
+        metrics = self.item_delegate.grid_metrics
+        self.list_view.set_thumbnail_grid(metrics.grid_size, metrics.cell_size.height(), self.browser_thumbnail_arrangement)
+
+    def _on_thumbnail_grid_layout_changed(self) -> None:
+        if self._shutdown_prepared:
+            return
+        presentation = getattr(self, "_thumbnail_presentation", None)
+        if presentation is not None:
+            presentation.recenter()
+        self._schedule_thumbnail_requests()
 
     def _on_list_current_changed(
         self,
@@ -7085,9 +7099,9 @@ class BrowserWindow(QMainWindow):
         dialog = SettingsDialog(
             self.config,
             self,
-            cache_usage_getter=self.thumbnail_provider.disk_cache_usage_bytes,
             pdfium_service=self.pdfium_service,
-            cache_statistics_getter=self.thumbnail_provider.cache_statistics,
+            prepare_cache_statistics=self.thumbnail_provider.prepare_settings_cache_statistics,
+            defer_tabs=True,
             seven_zip_locator=(
                 self.archive_backend_registry.locator
                 if self.archive_backend_registry is not None
@@ -7943,7 +7957,6 @@ class BrowserWindow(QMainWindow):
             self.item_model.bind_thumbnail_memory(self.thumbnail_provider)
             self.item_delegate._display_surface_cache.bind_memory(self.thumbnail_provider)
         self.list_view.setViewMode(QListView.ViewMode.IconMode)
-        self.list_view.setResizeMode(QListView.ResizeMode.Adjust)
         self.list_view.setMovement(QListView.Movement.Static)
         self.list_view.setVerticalScrollMode(
             QListView.ScrollMode.ScrollPerPixel
@@ -7960,6 +7973,7 @@ class BrowserWindow(QMainWindow):
         self.list_view.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.list_view.ensure_viewport_drop_target()
         self._apply_list_view_geometry()
+        self.list_view.thumbnailLayoutChanged.connect(self._on_thumbnail_grid_layout_changed)
         self.list_view.activated.connect(self.open_item)
         self.list_view.selectionModel().currentChanged.connect(
             self._on_list_current_changed
@@ -8471,6 +8485,9 @@ class BrowserWindow(QMainWindow):
             self.add_current_folder_bookmark
         )
         bookmark_menu.addAction(self.add_folder_bookmark_action)
+        self.current_folder_filter_action = bookmark_menu.addAction(tr('現在のフォルダの画像フィルター…'))
+        self.current_folder_filter_action.triggered.connect(self.edit_current_folder_filter)
+        bookmark_menu.addAction(tr('フォルダ別画像フィルターの管理…'), self.manage_folder_filters)
         self.folder_sort_rules_action = bookmark_menu.addAction(tr('並び順変更指定…'))
         self.folder_sort_rules_action.triggered.connect(self.edit_folder_sort_rules)
         self.toggle_folder_bookmark_shortcut = QShortcut(
@@ -9024,18 +9041,7 @@ class BrowserWindow(QMainWindow):
             self._schedule_thumbnail_requests(0)
 
     def _visible_row_range(self) -> tuple[int, int] | None:
-        viewport = self.list_view.viewport()
-        grid = self.list_view.gridSize()
-        return calculate_grid_visible_range(
-            row_count=self.item_model.rowCount(),
-            # Match QListView's strict right-edge wrapping, including when
-            # the chosen item spacing makes the viewport an exact multiple.
-            viewport_width=max(1, viewport.width() - 1),
-            viewport_height=viewport.height(),
-            grid_width=grid.width(),
-            grid_height=grid.height(),
-            vertical_offset=self.list_view.verticalScrollBar().value(),
-        )
+        return self.list_view.thumbnail_visible_rows(self.item_model.rowCount())
 
     def _schedule_thumbnail_requests(self, delay_ms: int = 30) -> None:
         if self._shutdown_prepared:
@@ -9048,7 +9054,7 @@ class BrowserWindow(QMainWindow):
 
     def _on_list_scrolled(self, value: int) -> None:
         now = monotonic()
-        if self._restoring_list_view_state:
+        if self._restoring_list_view_state or self.list_view.reflowing_thumbnail_grid:
             self._last_scroll_value = int(value)
             self._last_scroll_time = now
             return
@@ -9308,14 +9314,8 @@ class BrowserWindow(QMainWindow):
         )
 
     def _visible_anchor_index(self) -> QModelIndex:
-        viewport = self.list_view.viewport()
-        grid_width = max(1, self.list_view.gridSize().width())
-        sample_x = min(max(1, grid_width // 2), max(1, viewport.width() - 1))
-        for y in range(1, max(2, viewport.height()), 4):
-            index = self.list_view.indexAt(QPoint(sample_x, y))
-            if index.isValid():
-                return index
-        return QModelIndex()
+        region = self._visible_row_range()
+        return self.item_model.index(region[0], 0) if region is not None else QModelIndex()
 
     def _schedule_list_view_state_restore(
         self,
@@ -9572,6 +9572,7 @@ class BrowserWindow(QMainWindow):
             )
         self.up_action.setEnabled(can_go_up)
         self.refresh_action.setEnabled(self.current_path is not None)
+        self.current_folder_filter_action.setEnabled(self.current_path is not None)
         self._update_file_action_states()
 
     def _update_file_action_states(self) -> None:
@@ -10503,6 +10504,7 @@ class BrowserWindow(QMainWindow):
         location_action = menu.addAction(tr('エクスプローラーで場所を開く'))
         menu.addSeparator()
         rename_action = menu.addAction(tr('表示名を変更'))
+        filter_action = menu.addAction(tr('フォルダーの画像フィルター…'))
         move_up_action = menu.addAction(tr('上へ移動'))
         move_down_action = menu.addAction(tr('下へ移動'))
         remove_action = menu.addAction(tr('お気に入りから削除'))
@@ -10531,6 +10533,8 @@ class BrowserWindow(QMainWindow):
             )
         elif selected == rename_action:
             self.rename_folder_bookmark(index)
+        elif selected == filter_action:
+            edit_favorite_folder_filter(self, self.config, entry.path)
         elif selected == move_up_action:
             self.move_folder_bookmark(index, -1)
         elif selected == move_down_action:

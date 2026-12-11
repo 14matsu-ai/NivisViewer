@@ -29,6 +29,7 @@ revision, copyright and notices are listed above.
 | Reference structure | NivisViewer mapping |
 | --- | --- |
 | `CatalogForm.Designer.cs`, `CatalogForm`: distinct distance presets and line-count presets | `app/browser_wheel_scroll.py`, `BrowserWheelScrollAccumulator`; `app/explorer_list_view.py`, `ExplorerListView.wheelEvent`: preserve system and row modes, add independent logical-pixel and viewport-percentage modes |
+| `source/ZipPla/CatalogForm.cs`, `ThumbViewer.updateRowsCols` (31523–31586), `getFrameWidthPrimary` and `getThumbnailRectangle` (30927–30943) | `app/browser_thumbnail_grid.py` translates the four column-spacing and alignment rules using the Browser's existing independent minimum gaps. `app/explorer_list_view.py` applies the pitch and origins through Qt's native grid and contents offsets. Scroll anchoring, hit testing and thumbnail cache ownership stay in NivisViewer. |
 
 
 | Fixed source / observed behavior | Adopted mapping |

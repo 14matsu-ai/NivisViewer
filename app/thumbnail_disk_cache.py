@@ -1121,6 +1121,16 @@ class ThumbnailDiskCache:
                 "encoder": self._encoder,
             }
 
+    def statistics_when_available(self, cancelled: threading.Event) -> dict[str, object]:
+        """Wait interruptibly for the cached counters, including during clear."""
+        while not cancelled.is_set():
+            if self._lock.acquire(timeout=0.05):
+                try:
+                    return self.statistics() if not cancelled.is_set() else {}
+                finally:
+                    self._lock.release()
+        return {}
+
     def cleanup_if_due(self, *, force: bool = False) -> int:
         with self._lock:
             if not self.enabled or self._connection is None:

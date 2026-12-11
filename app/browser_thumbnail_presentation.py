@@ -4,7 +4,7 @@ from time import perf_counter
 
 from PySide6.QtCore import QObject, QRect, QTimer, Slot
 from .browser_thumbnail_surface import BrowserThumbnailDisplayPlan
-from .browser_thumbnail_scheduler import ThumbnailPriority, calculate_grid_visible_range
+from .browser_thumbnail_scheduler import ThumbnailPriority
 
 
 class BrowserThumbnailPresentation(QObject):
@@ -139,8 +139,7 @@ class BrowserThumbnailPresentation(QObject):
             # Bounded to the nearby display band; never query the shell on
             # the scroll signal or walk the entire listing for decorations.
             decorations = {}
-            columns = max(1, (self.window.list_view.viewport().width()-1)
-                          // max(1, self.window.list_view.gridSize().width()))
+            columns = self.window.list_view.thumbnail_columns()
             reverse_guard = set(list(behind)[:columns])
             entries = []
             priorities = {}
@@ -274,11 +273,8 @@ class BrowserThumbnailPresentation(QObject):
             delta = new_value-old_value
             exposure = QRect(0, max(0, height-delta) if delta > 0 else 0,
                              view.viewport().width(), min(height, abs(delta)))
-            grid = view.gridSize()
-            region = calculate_grid_visible_range(row_count=window.item_model.rowCount(),
-                viewport_width=max(1, view.viewport().width()-1), viewport_height=exposure.height(),
-                grid_width=grid.width(), grid_height=grid.height(),
-                vertical_offset=new_value+exposure.top())
+            region = view.thumbnail_visible_rows(window.item_model.rowCount(),
+                scroll=new_value, top=exposure.top(), height=exposure.height())
             if region is None:
                 return
             offset = view.verticalScrollBar().value()-new_value

@@ -10,6 +10,7 @@ from .archive_backend import (
     ArchiveListing,
     MAX_ARCHIVE_ENTRIES,
     MAX_IMAGE_ENTRY_BYTES,
+    has_seven_zip_signature,
 )
 from .seven_zip_locator import SevenZipInfo, SevenZipLocator
 from .seven_zip_parser import parse_seven_zip_listing
@@ -28,8 +29,10 @@ class SevenZipBackend:
         locator: SevenZipLocator | None = None,
         explicit_path_getter=None,
         runner_factory=SevenZipProcessRunner,
+        bundled_executable: Path | None = None,
     ) -> None:
         self._fixed_executable = str(executable_path or "")
+        self._bundled_executable = bundled_executable
         self._locator = locator or SevenZipLocator()
         self._explicit_path_getter = explicit_path_getter or (lambda: "")
         self._runner_factory = runner_factory
@@ -89,9 +92,20 @@ class SevenZipBackend:
                 ) from exc
             raise
         self._raise_for_result(result, archive_path=target, allow_warning=True)
+        output = result.stdout.decode("utf-8-sig", errors="replace")
+        if (
+            self._bundled_executable is None
+            and result.return_code == 0
+            and not output.strip()
+            and has_seven_zip_signature(target)
+        ):
+            raise ArchiveBackendError(
+                ArchiveErrorCode.UNSUPPORTED_ARCHIVE,
+                debug_message="External 7-Zip did not produce a technical listing for a 7z container",
+            )
         warning_messages = self._warning_messages(result)
         listing = parse_seven_zip_listing(
-            result.stdout.decode("utf-8", errors="replace"),
+            output,
             target,
             maximum_entries=MAX_ARCHIVE_ENTRIES,
             warning_messages=warning_messages,
@@ -148,8 +162,17 @@ class SevenZipBackend:
         with self._lock:
             if self._info is not None:
                 return self._info
-        explicit = self._fixed_executable or str(self._explicit_path_getter() or "")
-        info = self._locator.locate(explicit)
+        if self._bundled_executable is None:
+            explicit = self._fixed_executable or str(self._explicit_path_getter() or "")
+            info = self._locator.locate(explicit)
+        else:
+            executable = self._bundled_executable
+            try:
+                available = executable.is_absolute() and executable.is_file()
+            except OSError as exc:
+                info = SevenZipInfo(str(executable), False, None, str(exc))
+            else:
+                info = SevenZipInfo(str(executable), available, None, None)
         with self._lock:
             self._info = info
             if info.available and self._runner is None:

@@ -9,6 +9,8 @@ from PySide6.QtCore import (
     QModelIndex,
     QPoint,
     QRect,
+    QSize,
+    QTimer,
     Qt,
     Signal,
 )
@@ -26,7 +28,9 @@ from PySide6.QtGui import (
     QPen,
     QWheelEvent,
 )
-from PySide6.QtWidgets import QApplication, QListView, QRubberBand, QScrollBar, QTreeView
+from PySide6.QtWidgets import (
+    QApplication, QListView, QRubberBand, QScrollBar, QStyle, QStyleOption, QTreeView,
+)
 
 from .item_tooltip_controller import ItemTooltipController
 
@@ -35,6 +39,7 @@ from .browser_pointer_controller import (
     BrowserPointerState,
 )
 from .browser_wheel_scroll import BrowserWheelScrollAccumulator
+from .browser_thumbnail_grid import arrange_thumbnail_grid
 from .drag_drop import (
     FileDragController,
     is_internal_path_mime,
@@ -79,9 +84,21 @@ class ExplorerListView(QListView):
     paintStarting = Signal()
     scrollPreparing = Signal(int, int)
     folderGestureRecognized = Signal(str)
+    thumbnailLayoutChanged = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
+        self._thumbnail_minimum = None
+        self._thumbnail_item_height = 0
+        self._thumbnail_arrangement = "left"
+        self._thumbnail_grid = None
+        self._thumbnail_left = 0
+        self._thumbnail_viewport_size = QSize()
+        self.reflowing_thumbnail_grid = False
+        self._thumbnail_layout_timer = QTimer(self)
+        self._thumbnail_layout_timer.setSingleShot(True)
+        self._thumbnail_layout_timer.setInterval(16)
+        self._thumbnail_layout_timer.timeout.connect(self._apply_thumbnail_grid)
         self._scroll_trace = None
         self._prepared_move = None
         self._announcing_scroll = False
@@ -123,6 +140,116 @@ class ExplorerListView(QListView):
         self.setDragEnabled(False)
         self.setDragDropMode(QListView.DragDropMode.DropOnly)
 
+    def set_thumbnail_grid(self, minimum: QSize, item_height: int, arrangement: str) -> None:
+        self._thumbnail_minimum = QSize(minimum)
+        self._thumbnail_item_height = item_height
+        self._thumbnail_arrangement = arrangement
+        self.setResizeMode(QListView.ResizeMode.Fixed)
+        self._apply_thumbnail_grid()
+
+    def _native_thumbnail_width(self) -> int:
+        # IconMode reserves an AsNeeded vertical scrollbar in its wrapping
+        # bounds even while the scrollbar is hidden.
+        width = self.maximumViewportSize().width()
+        style = self.style()
+        scrollbar = self.verticalScrollBar()
+        if (
+            self.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAsNeeded
+            and not style.pixelMetric(QStyle.PixelMetric.PM_ScrollView_ScrollBarOverlap, None, scrollbar)
+        ):
+            width -= style.pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent, None, scrollbar)
+            if style.styleHint(QStyle.StyleHint.SH_ScrollView_FrameOnlyAroundContents, None, self):
+                option = QStyleOption()
+                option.initFrom(self)
+                width -= 2 * style.pixelMetric(QStyle.PixelMetric.PM_DefaultFrameWidth, option, self)
+        return max(1, width)
+
+    def thumbnail_columns(self) -> int:
+        if self._thumbnail_grid is not None:
+            return self._thumbnail_grid.columns
+        return max(1, (self._native_thumbnail_width() - 1) // max(1, self.gridSize().width()))
+
+    def thumbnail_visible_rows(
+        self, count: int, *, scroll: int | None = None, top: int = 0, height: int | None = None,
+    ) -> tuple[int, int] | None:
+        grid = self._thumbnail_grid
+        if grid is None:
+            return None
+        if scroll is None:
+            scroll = self.verticalScrollBar().value()
+        if height is None:
+            height = self.viewport().height()
+        return grid.visible_rows(count, self._thumbnail_item_height, scroll, top, height)
+
+    def horizontalOffset(self) -> int:
+        # Translate the native contents coordinate system for paint, hit
+        # testing and selection together. The gutters still belong to the
+        # viewport, including for background clicks and drops.
+        return super().horizontalOffset() - self._thumbnail_left
+
+    def verticalOffset(self) -> int:
+        grid = self._thumbnail_grid
+        return super().verticalOffset() - (grid.top if grid is not None else 0)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if (
+            self._thumbnail_minimum is not None
+            and not self.reflowing_thumbnail_grid
+            and not self._thumbnail_layout_timer.isActive()
+        ):
+            self._thumbnail_layout_timer.start()
+
+    def doItemsLayout(self) -> None:
+        if self._thumbnail_minimum is None:
+            super().doItemsLayout()
+        else:
+            self._apply_thumbnail_grid(native_layout_requested=True)
+
+    def _apply_thumbnail_grid(self, *, native_layout_requested: bool = False) -> None:
+        if self.reflowing_thumbnail_grid:
+            return
+        self._thumbnail_layout_timer.stop()
+        old = self._thumbnail_grid
+        minimum = self._thumbnail_minimum
+        grid = arrange_thumbnail_grid(
+            self._native_thumbnail_width(), minimum.width(), minimum.height(),
+            self._thumbnail_arrangement,
+        )
+        model = self.model()
+        count = model.rowCount() if model is not None else 0
+        scroll = self.verticalScrollBar()
+        region = self.thumbnail_visible_rows(count)
+        anchor = None
+        if old is not None and grid != old and region is not None and scroll.value() > 0:
+            row = region[0]
+            anchor = (row, (row // old.columns) * old.height + old.top - scroll.value())
+
+        self.reflowing_thumbnail_grid = True
+        try:
+            self._thumbnail_grid = grid
+            size = QSize(grid.width, grid.height)
+            if self.gridSize() != size:
+                self.setGridSize(size)
+            if grid != old or native_layout_requested:
+                super().doItemsLayout()
+            viewport_size = self.viewport().size()
+            left = (
+                max(0, (viewport_size.width() - grid.columns * grid.width) // 2)
+                if self._thumbnail_arrangement != "left" else 0
+            )
+            changed = grid != old or left != self._thumbnail_left or viewport_size != self._thumbnail_viewport_size
+            self._thumbnail_left = left
+            self._thumbnail_viewport_size = viewport_size
+            if anchor is not None:
+                row, y = anchor
+                scroll.setValue((row // grid.columns) * grid.height + grid.top - y)
+        finally:
+            self.reflowing_thumbnail_grid = False
+        if changed:
+            self.viewport().update()
+            self.thumbnailLayoutChanged.emit()
+
     def set_wheel_scroll_policy(
         self,
         mode: object,
@@ -139,7 +266,7 @@ class ExplorerListView(QListView):
 
     def _announce_scroll(self, old_value, new_value):
         pair = (old_value, new_value)
-        if self._announcing_scroll or pair == self._prepared_move:
+        if self.reflowing_thumbnail_grid or self._announcing_scroll or pair == self._prepared_move:
             return
         self._announcing_scroll = True
         trace = self._scroll_trace
@@ -605,6 +732,9 @@ class ExplorerListView(QListView):
         if model is None:
             return range(0)
         row_count = model.rowCount()
+        if self._thumbnail_grid is not None:
+            region = self.thumbnail_visible_rows(row_count, top=rectangle.top(), height=rectangle.height())
+            return range(region[0], region[1] + 1) if region is not None else range(0)
         grid = self.gridSize()
         if (
             self.viewMode() is not QListView.ViewMode.IconMode
@@ -613,7 +743,7 @@ class ExplorerListView(QListView):
             or grid.height() <= 0
         ):
             return range(row_count)
-        columns = max(1, self.viewport().width() // grid.width())
+        columns = self.thumbnail_columns()
         content_top = rectangle.top() + self.verticalScrollBar().value()
         content_bottom = rectangle.bottom() + self.verticalScrollBar().value()
         first_grid_row = max(0, content_top // grid.height() - 1)

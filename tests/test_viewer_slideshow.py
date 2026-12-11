@@ -120,10 +120,21 @@ def test_shift_s_enter_starts_and_cancel_preserves_interval(window, qapp):
     assert window.slideshow_timer.isActive()
     assert window.slideshow_timer.interval() == 7000
     window.slideshow_timer.stop()
+    window.activateWindow()
     window.viewer.setFocus()
     qapp.processEvents()
-    QTimer.singleShot(0, lambda: QApplication.activeModalWidget().reject())
+    assert QApplication.focusWidget() is window.viewer
+    rejected = []
+
+    def reject_dialog():
+        dialog = QApplication.activeModalWidget()
+        assert isinstance(dialog, QInputDialog)
+        rejected.append(True)
+        dialog.reject()
+
+    QTimer.singleShot(0, reject_dialog)
     QTest.keyClick(window.viewer, Qt.Key.Key_S, Qt.KeyboardModifier.ShiftModifier)
+    assert rejected == [True]
     assert window.slideshow_timer.interval() == 7000
     assert not window.slideshow_timer.isActive()
 

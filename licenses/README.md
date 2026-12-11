@@ -38,3 +38,7 @@ and checksum before using these texts without network access.
 the exact `license/AGPL.txt` and `license/About.txt` files from fixed revision
 `07955f5267e2fb92d6fc6e40fde2507d8fb07b3b` for the Viewer processing
 structure provenance recorded in `docs/ZIPPLAFORK_COMPARISON.md`.
+
+`7-Zip/26.06/` contains the official 7-Zip Extra notice, the complete
+LGPL-2.1 text, and the matching upstream source archive for the portable
+build's x64 `7za.exe`. See the [source information](7-Zip/26.06/SOURCES.txt).

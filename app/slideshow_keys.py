@@ -19,6 +19,9 @@ class SlideshowKeys(QObject):
         chord_enabled=lambda: True,
         toggle_enabled=lambda: True,
         choose_enabled=lambda: True,
+        filter_slot=None,
+        single_key=lambda _key: None,
+        single_key_enabled=lambda _key: False,
     ):
         super().__init__(window)
         self.window = window
@@ -28,22 +31,32 @@ class SlideshowKeys(QObject):
         self.chord_enabled = chord_enabled
         self.toggle_enabled = toggle_enabled
         self.choose_enabled = choose_enabled
-        self.digits = []
-        self.s_held = False
-        self.used = False
+        self.filter_slot = filter_slot
+        self.single_key = single_key
+        self.single_key_enabled = single_key_enabled
+        self.digits: list[int] = []
+        self.used_digits: set[int] = set()
+        self.reset()
         QApplication.instance().installEventFilter(self)
 
     def reset(self):
         self.digits.clear()
         self.s_held = False
         self.used = False
+        self.f_held = False
+        self.f_used = False
+        self.used_digits.clear()
 
-    def _eligible(self, watched):
+    def _eligible(self, watched, *, allow_focus_transition=False):
         if not isinstance(watched, QWidget) or watched.window() is not self.window:
             return False
         if QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None:
             return False
         focus = QApplication.focusWidget()
+        # Changing native window chrome can briefly leave no focused child.
+        # The event is still addressed to this Viewer in that interval.
+        if focus is None and allow_focus_transition:
+            focus = watched
         if focus is None or focus.window() is not self.window:
             return False
         current = focus
@@ -69,17 +82,21 @@ class SlideshowKeys(QObject):
             QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress, QEvent.Type.KeyRelease,
         }:
             return False
-        if not self._eligible(watched):
-            return False
         key = event.key()
         is_s = key == Qt.Key.Key_S
-        digit = int(key) - int(Qt.Key.Key_0) if Qt.Key.Key_1 <= key <= Qt.Key.Key_9 else None
-        if not is_s and digit is None:
+        has_filter = self.filter_slot is not None
+        is_f = has_filter and key == Qt.Key.Key_F
+        minimum_digit = Qt.Key.Key_0 if has_filter else Qt.Key.Key_1
+        digit = int(key) - int(Qt.Key.Key_0) if minimum_digit <= key <= Qt.Key.Key_9 else None
+        if not (is_s or is_f or digit is not None):
             return False
-        if not bool(self.chord_enabled()):
+        if not self._eligible(watched, allow_focus_transition=is_f or has_filter and digit is not None):
+            return False
+        slideshow = bool(self.chord_enabled())
+        if (is_s and not slideshow) or (not has_filter and not slideshow):
             return False
         modifiers = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
-        if digit is not None and modifiers != Qt.KeyboardModifier.NoModifier:
+        if (digit is not None or is_f) and modifiers != Qt.KeyboardModifier.NoModifier:
             # Only unmodified digits belong to the held-key chord. Leave
             # Shift/Ctrl/Alt digit shortcuts to Qt, including their override.
             self.reset()
@@ -92,6 +109,9 @@ class SlideshowKeys(QObject):
         if modifiers not in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.ShiftModifier):
             self.reset()
             return False
+        deferred_digit = has_filter and digit is not None and (
+            digit == 0 or self.single_key_enabled(key)
+        )
         if kind == QEvent.Type.ShortcutOverride:
             if is_shift_s and bool(self.choose_enabled()):
                 event.accept()
@@ -101,7 +121,7 @@ class SlideshowKeys(QObject):
             ):
                 event.accept()
                 return True
-            if digit is not None:
+            if is_f or digit is not None:
                 event.accept()
                 return True
             return False
@@ -109,13 +129,25 @@ class SlideshowKeys(QObject):
             return (
                 is_shift_s
                 or bool(self.digits)
+                or is_f
                 or (is_s and (self.s_held or bool(self.toggle_enabled())))
             )
         if kind == QEvent.Type.KeyRelease:
             if digit is not None:
-                if digit in self.digits:
+                held = digit in self.digits
+                if held:
                     self.digits.remove(digit)
-                return False
+                used = digit in self.used_digits
+                self.used_digits.discard(digit)
+                if held and deferred_digit and not used:
+                    self.single_key(key)
+                return deferred_digit or used or self.f_held
+            if is_f:
+                single = self.f_held and not self.f_used
+                self.f_held = self.f_used = False
+                if single:
+                    self.single_key(key)
+                return True
             toggle = self.s_held and not self.used
             self.s_held = False
             self.used = False
@@ -130,12 +162,26 @@ class SlideshowKeys(QObject):
                 self.reset()  # A modal dialog owns subsequent releases.
                 self.choose()
                 return True
+        elif is_f:
+            if self.f_held:
+                return True
+            self.f_held = True
         elif modifiers == Qt.KeyboardModifier.NoModifier:
             if digit not in self.digits:
                 self.digits.append(digit)
-        if self.s_held and self.digits and not self.used:
+        if self.f_held and self.digits and not self.f_used:
+            selected = self.digits[-1]
+            self.f_used = True
+            if self.s_held:
+                self.used = True
+            self.filter_slot(selected)
+        if self.f_held and self.f_used:
+            self.used_digits.update(self.digits)
+        slideshow_digit = next((value for value in reversed(self.digits) if value), None)
+        if self.s_held and slideshow_digit is not None and not self.used and not self.f_held:
             self.used = True
-            self.start(self.digits[-1])
+            self.used_digits.add(slideshow_digit)
+            self.start(slideshow_digit)
         # Bare S is committed on release, so S-first chords never briefly
         # toggle the old interval before starting the requested interval.
-        return is_s or self.s_held
+        return is_f or deferred_digit or self.f_held or is_s or self.s_held

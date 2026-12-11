@@ -66,6 +66,7 @@ def show_shortcuts_help(parent: QWidget) -> None:
         html_text(tr("Viewer の入力コンテキスト")),
         html_text(tr("拡大・原寸表示では矢印キーで画像を移動し、Shiftで移動量を増やします。")),
         html_text(tr("数字キー＋Sの間隔指定は、キーを押す順序を問いません。")),
+        html_text(tr("1～9＋Fで画像フィルターを適用し、0＋Fで解除します。キーの順序はどちらでも使えます。")),
         html_text(chord_state),
         html_text(tr("一時状態の解除は拡大鏡・ジェスチャーを優先し、なければ全画面を解除します。")),
     ]

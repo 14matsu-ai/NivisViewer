@@ -119,6 +119,7 @@ class ApplicationController(QObject):
         path_availability_service: PathAvailabilityService | None = None,
         file_registration_service=None,
         file_operation_service=None,
+        bundled_seven_zip_path: Path | None = None,
     ) -> None:
         super().__init__(parent if parent is not None else application)
         ensure_gui_garbage_collector()
@@ -136,6 +137,7 @@ class ApplicationController(QObject):
         )
         self.archive_backend_registry = ArchiveBackendRegistry(
             config_manager=self.config,
+            bundled_seven_zip_path=bundled_seven_zip_path,
         )
         self.pdfium_service = pdfium_service or PdfiumService()
         self.adjacent_book_search = (

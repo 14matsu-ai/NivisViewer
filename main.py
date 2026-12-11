@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from app.app_icon import install_application_icon
 from app.app_paths import _probe_writable, resolve_app_paths
 from app.application_controller import ApplicationController
+from app.bundled_tools import BUNDLED_SEVEN_ZIP
 from app.command_line import parse_command_line, version_text
 from app.config_manager import ConfigManager
 from app.frozen_smoke import run_frozen_smoke
@@ -124,6 +125,10 @@ def _run_application(application, paths, options, message, broker) -> int:
         application,
         config_manager=config,
         metadata_store=metadata,
+        bundled_seven_zip_path=(
+            paths.resource_dir / BUNDLED_SEVEN_ZIP
+            if paths.frozen and paths.portable else None
+        ),
         file_operation_service=(FileOperationService(shell_move=perform_moves) if os.name == 'nt' else None),
         file_registration_service=(
             WindowsFileRegistrationService(paths.executable_path)

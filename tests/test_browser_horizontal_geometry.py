@@ -30,8 +30,8 @@ class NoShellIcons:
 
 
 def synthetic_grid(qapp, tmp_path, density, width, *, image_size=QSize(388, 564),
-                   delegate_type=BrowserItemDelegate, **options):
-    view = QListView()
+                   delegate_type=BrowserItemDelegate, view_type=QListView, **options):
+    view = view_type()
     delegate = delegate_type(view, thumbnail_size=149, density=density,
                                    shell_icon_provider=NoShellIcons(), **options)
     model = BrowserItemModel(view)

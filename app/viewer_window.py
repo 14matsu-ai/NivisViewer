@@ -62,6 +62,8 @@ from .app_icon import install_window_icon
 from .book_session import AsyncBookOpenFailed, BookOpened, BookSession
 from .gui_garbage_collector import ensure_gui_garbage_collector
 from .viewer_shutdown import ViewerShutdown, CLOSING_VIEWERS as _CLOSING_VIEWERS
+from .viewer_filter_panel import ViewerFilterPanel
+from .viewer_image_filters import PRESETS, SCOPE, SLOTS, ViewerFilterState, filter_presets, filter_slots
 from .config_manager import (
     SLIDESHOW_INTERVAL_MAX_MS,
     SLIDESHOW_INTERVAL_MIN_MS,
@@ -416,9 +418,8 @@ class ViewerWindow(QMainWindow):
         self.square_image_tolerance_percent = int(self.settings["square_image_tolerance_percent"])
         self.split_wide_image = bool(self.settings.get("split_wide_image", False))
         self.horizontal_alignment = str(self.settings.get("horizontal_alignment", "center"))
-        self.brightness = max(0.1, min(3.0, float(self.settings.get("brightness", 1.0))))
-        self.contrast = max(0.1, min(3.0, float(self.settings.get("contrast", 1.0))))
-        self.gamma = max(0.1, min(5.0, float(self.settings.get("gamma", 1.0))))
+        self.image_filter_state = ViewerFilterState(self.config)
+        self.brightness = self.contrast = self.gamma = 1.0
         self.cache_size = int(self.settings.get("cache_size", 10))
         set_retained_frame_limit_mib(
             int(self.settings.get("viewer_animation_frame_memory_mib", 256))
@@ -710,6 +711,9 @@ class ViewerWindow(QMainWindow):
             chord_enabled=lambda: self.viewer_slideshow_chord_enabled,
             toggle_enabled=lambda: self._shortcut_has("viewer_slideshow_toggle", "S"),
             choose_enabled=lambda: self._shortcut_has("viewer_slideshow_interval", "Shift+S"),
+            filter_slot=self._apply_image_filter_slot,
+            single_key=self._activate_held_key_shortcut,
+            single_key_enabled=lambda key: self._held_key_shortcut(key) is not None,
         )
         self._restore_window_state()
         self._apply_settings_to_widgets()
@@ -1554,22 +1558,21 @@ class ViewerWindow(QMainWindow):
         background_color_action.triggered.connect(self.set_background_color_dialog)
         thumbnail_size_action = QAction(tr('サムネイルサイズ'), self)
         thumbnail_size_action.triggered.connect(self.set_thumbnail_size_dialog)
-        brightness_action = QAction(tr('明るさ'), self)
-        brightness_action.triggered.connect(self.set_brightness_dialog)
-        contrast_action = QAction(tr('コントラスト'), self)
-        contrast_action.triggered.connect(self.set_contrast_dialog)
-        gamma_action = QAction(tr('ガンマ'), self)
-        gamma_action.triggered.connect(self.set_gamma_dialog)
-        reset_adjustments_action = QAction(tr('画像補正をリセット'), self)
-        reset_adjustments_action.triggered.connect(self.reset_image_adjustments)
+        self.image_filter_dock = QDockWidget(tr("画像フィルター"), self)
+        self.image_filter_dock.setObjectName("viewer_image_filter_dock")
+        self.image_filter_panel = ViewerFilterPanel(self.config, self.image_filter_state, self.image_filter_dock)
+        self.image_filter_panel.values_changed.connect(self._edit_image_filter)
+        self.image_filter_panel.preset_activated.connect(self._apply_image_filter_preset)
+        self.image_filter_panel.original_held.connect(self.viewer.image_filter_projection.set_original_held)
+        self.image_filter_panel.clear_requested.connect(lambda: self._apply_image_filter_slot(0))
+        self.image_filter_dock.setWidget(self.image_filter_panel)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.image_filter_dock)
+        self.image_filter_dock.hide()
         settings_menu.addAction(gap_action)
         settings_menu.addAction(background_color_action)
         settings_menu.addAction(thumbnail_size_action)
         settings_menu.addSeparator()
-        settings_menu.addAction(brightness_action)
-        settings_menu.addAction(contrast_action)
-        settings_menu.addAction(gamma_action)
-        settings_menu.addAction(reset_adjustments_action)
+        settings_menu.addAction(self.image_filter_dock.toggleViewAction())
 
         move_menu = menu_bar.addMenu(tr('移動', disambiguation="navigation"))
         self.history_back_action = QAction(tr('表示履歴を戻る'), self)
@@ -1674,6 +1677,8 @@ class ViewerWindow(QMainWindow):
             shortcut.setKey(QKeySequence())
             shortcut.deleteLater()
         self._viewer_dynamic_shortcuts = []
+        self._held_key_shortcuts = {}
+        held_keys = {"F", *"0123456789"}
         # These actions are driven by the press/repeat/release event path so
         # that rapid navigation has one owner and never fires twice.
         for attribute in (
@@ -1709,10 +1714,13 @@ class ViewerWindow(QMainWindow):
         for action_id, attribute in action_map.items():
             action = getattr(self, attribute, None)
             if action is not None:
-                action.setShortcuts([
-                    QKeySequence(value)
-                    for value in self.shortcut_bindings.get(action_id, [])
-                ])
+                shortcuts = []
+                for value in self.shortcut_bindings.get(action_id, []):
+                    if value in held_keys:
+                        self._held_key_shortcuts[value] = self._activate_viewer_action(action)
+                    else:
+                        shortcuts.append(QKeySequence(value))
+                action.setShortcuts(shortcuts)
         handlers: dict[str, Callable[[], object]] = {
             "viewer_open_with": self.open_current_with_application_picker,
             "viewer_toggle_spread": lambda: self.dispatch_command(commands.TOGGLE_SPREAD),
@@ -1732,6 +1740,9 @@ class ViewerWindow(QMainWindow):
                 continue
             values = self.shortcut_bindings.get(action_id, [])
             for value in values:
+                if value in held_keys:
+                    self._held_key_shortcuts[value] = handler
+                    continue
                 if action_id == "viewer_slideshow_toggle" and value == "S" and self.viewer_slideshow_chord_enabled:
                     continue
                 if action_id == "viewer_slideshow_interval" and value == "Shift+S" and self.viewer_slideshow_chord_enabled:
@@ -1742,6 +1753,23 @@ class ViewerWindow(QMainWindow):
                     shortcut.setAutoRepeat(False)
                 shortcut.activated.connect(handler)
                 self._viewer_dynamic_shortcuts.append(shortcut)
+
+    @staticmethod
+    def _activate_viewer_action(action: QAction) -> Callable[[], object]:
+        return lambda: action.trigger() if action.isEnabled() else None
+
+    def _held_key_shortcut(self, key: int) -> Callable[[], object] | None:
+        sequence = chr(key)
+        navigation = self._navigation_key_action(sequence)
+        if navigation is not None:
+            # The chord router commits once on release and has no repeat sequence.
+            return lambda: navigation(NavigationInputKind.DISCRETE)
+        return self._held_key_shortcuts.get(sequence)
+
+    def _activate_held_key_shortcut(self, key: int) -> None:
+        handler = self._held_key_shortcut(key)
+        if handler is not None:
+            handler()
 
     def _restore_window_state(self) -> None:
         geometry_text = self.settings.get("window_geometry", "")
@@ -1809,6 +1837,8 @@ class ViewerWindow(QMainWindow):
         self._update_status()
 
     def apply_settings(self, changed: dict[str, object]) -> None:
+        if {PRESETS, SCOPE, SLOTS}.intersection(changed):
+            self.image_filter_panel.sync()
         if "viewer_animation_frame_memory_mib" in changed:
             set_retained_frame_limit_mib(int(changed["viewer_animation_frame_memory_mib"]))
         if "viewer_delete_mode" in changed:
@@ -2500,6 +2530,12 @@ class ViewerWindow(QMainWindow):
             self._browser_navigation_snapshot = None
 
         self._metadata_book_path = str(opened.source_path)
+        filter_folder = (
+            opened.source_path if isinstance(self.book_session.source, FolderImageSource)
+            else opened.source_path.parent
+        )
+        if self.image_filter_state.open_book(opened.source_path, folder=filter_folder):
+            self._update_image_filter_view(show_name=True)
         self._metadata_book_item_type = self._metadata_item_type_for_source(
             self.book_session.source,
             opened.source_path,
@@ -3121,7 +3157,10 @@ class ViewerWindow(QMainWindow):
                     tr('解像度: {p0}', p0=resolution or '-'),
                     tr('表示モード: {p0}', p0=self.view_mode),
                     tr('綴じ方向: {p0}', p0=tr('右綴じ') if self.reading_direction == 'rtl' else tr('左綴じ')),
-                    tr('画像補正: 明るさ {p0:.2f} / コントラスト {p1:.2f} / ガンマ {p2:.2f}', p0=self.brightness, p1=self.contrast, p2=self.gamma),
+                    tr('画像補正: 明るさ {p0:.2f} / コントラスト {p1:.2f} / ガンマ {p2:.2f}',
+                       p0=self.image_filter_state.values.brightness / 100,
+                       p1=self.image_filter_state.values.contrast / 100,
+                       p2=self.image_filter_state.values.gamma / 100),
                 ]
             ),
         )
@@ -3338,23 +3377,36 @@ class ViewerWindow(QMainWindow):
         self.page_list.setIconSize(QSize(size, size))
         self._refresh_page_list_thumbnail_spec()
 
-    def set_brightness_dialog(self) -> None:
-        value, accepted = QInputDialog.getDouble(self, tr('明るさ'), tr('倍率:'), self.brightness, 0.1, 3.0, 2)
-        if accepted:
-            self._set_image_adjustments(brightness=value)
+    def _edit_image_filter(self, values) -> None:
+        self.image_filter_state.apply(values, self.image_filter_state.preset_id)
+        self._update_image_filter_view()
 
-    def set_contrast_dialog(self) -> None:
-        value, accepted = QInputDialog.getDouble(self, tr('コントラスト'), tr('倍率:'), self.contrast, 0.1, 3.0, 2)
-        if accepted:
-            self._set_image_adjustments(contrast=value)
+    def _apply_image_filter_preset(self, preset_id: str) -> None:
+        preset = filter_presets(self.config).get(preset_id)
+        if preset is not None:
+            self.image_filter_state.apply(preset.values, preset_id)
+            self._update_image_filter_view(show_name=True)
 
-    def set_gamma_dialog(self) -> None:
-        value, accepted = QInputDialog.getDouble(self, tr('ガンマ'), tr('値:'), self.gamma, 0.1, 5.0, 2)
-        if accepted:
-            self._set_image_adjustments(gamma=value)
+    def _apply_image_filter_slot(self, slot: int) -> None:
+        if slot == 0:
+            self.image_filter_state.clear()
+            self._update_image_filter_view()
+            self._show_image_filter_status(tr("画像フィルターを解除しました"))
+        elif preset_id := filter_slots(self.config).get(str(slot)):
+            self._apply_image_filter_preset(preset_id)
 
-    def reset_image_adjustments(self) -> None:
-        self._set_image_adjustments(brightness=1.0, contrast=1.0, gamma=1.0)
+    def _update_image_filter_view(self, *, show_name=False) -> None:
+        self.viewer.image_filter_projection.set_values(self.image_filter_state.values)
+        self.image_filter_panel.sync_values()
+        if show_name:
+            preset = filter_presets(self.config).get(self.image_filter_state.preset_id)
+            if preset is not None:
+                self._show_image_filter_status(tr("画像フィルター: {p0}", p0=preset.name))
+
+    def _show_image_filter_status(self, message: str) -> None:
+        self._set_status_override(message, 2000)
+        if self._is_fullscreen_mode():
+            self.viewer.show_filter_notice(message, 2000)
 
     def _set_image_adjustments(
         self,
@@ -6883,9 +6935,8 @@ class ViewerWindow(QMainWindow):
 
     def _navigation_key_action(
         self,
-        event: QKeyEvent,
+        sequence: str,
     ) -> Callable[[NavigationInputKind], None] | None:
-        sequence = self._event_sequence_text(event)
         actions: tuple[tuple[str, Callable[[NavigationInputKind], None]], ...] = (
             ("viewer_next_page_or_scroll", lambda kind: self.next_page_or_scroll(input_kind=kind)),
             ("viewer_previous_page_or_scroll", lambda kind: self.previous_page_or_scroll(input_kind=kind)),
@@ -6927,7 +6978,7 @@ class ViewerWindow(QMainWindow):
             event.accept()
             return True
 
-        action = self._navigation_key_action(event)
+        action = self._navigation_key_action(self._event_sequence_text(event))
         if action is None:
             return False
         if event_type == QEvent.Type.ShortcutOverride:

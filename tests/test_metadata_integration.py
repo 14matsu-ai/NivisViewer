@@ -442,6 +442,8 @@ def test_controller_shutdown_flushes_and_closes_store_idempotently(
     tmp_path: Path,
     qapp: QApplication,
 ) -> None:
+    from tests.test_application_controller import wait_until
+
     book = tmp_path / "shutdown"
     write_book(book, 3)
     controller = make_controller(tmp_path, qapp)
@@ -451,7 +453,8 @@ def test_controller_shutdown_flushes_and_closes_store_idempotently(
     finish_presentation(qapp, window, 1)
 
     controller.shutdown()
-    controller.shutdown()
+    assert wait_until(qapp, controller.shutdown, timeout=10)
+    assert controller.shutdown()
 
     assert persisted_page(controller.config.metadata_database_path, book) == 1
     assert controller.metadata_store.enabled is False
@@ -470,6 +473,8 @@ def test_lifecycle_metadata_flush_does_not_probe_source(
     monkeypatch,
     operation: str,
 ) -> None:
+    from tests.test_application_controller import wait_until
+
     first_book = tmp_path / "first"
     second_book = tmp_path / "second"
     write_book(first_book, 3)
@@ -508,7 +513,6 @@ def test_lifecycle_metadata_flush_does_not_probe_source(
         finish_viewer_open(qapp, window)
     elif operation == "viewer_close":
         window.close()
-        from tests.test_application_controller import wait_until
         assert wait_until(qapp, lambda: window not in controller._viewer_windows)
     elif operation == "browser_close":
         assert browser is not None
@@ -533,9 +537,8 @@ def test_lifecycle_metadata_flush_does_not_probe_source(
         ) == 1
         assert calls == {"is_dir": 0}
     else:
-        for viewer in tuple(controller.viewer_windows):
-            viewer.close()
-        qapp.processEvents()
+        assert wait_until(qapp, controller.shutdown, timeout=10)
+        assert calls == {"is_dir": 0}
 
 
 def test_legacy_config_migrates_once_without_deleting_original_data(
