@@ -24,6 +24,10 @@ from app.image_source import (
 )
 from app.page_model import PageModel
 from app.raster_execution_budget import SourceRequestToken, source_request_scope
+from app.seven_zip_locator import SevenZipLocator
+from app.windows_file_association import WindowsFileAssociationResolver
+from app.winrar_locator import WinRARLocator
+from app.winrar_process import WinRARProcessResult, WinRARProcessRunner
 
 
 def image_bytes(color: str = "red") -> bytes:
@@ -31,6 +35,59 @@ def image_bytes(color: str = "red") -> bytes:
     with Image.new("RGB", (20, 30), color) as image:
         image.save(output, format="PNG")
     return output.getvalue()
+
+
+@pytest.mark.parametrize("suffix", [".rar", ".cbr"])
+@pytest.mark.parametrize("associated", ["WinRAR.exe", "UnRAR.exe"])
+def test_reopen_retries_failed_winrar_detection_without_reset(tmp_path, monkeypatch, suffix, associated):
+    install = tmp_path / "別の場所"
+    install.mkdir()
+    for name in ("WinRAR.exe", "UnRAR.exe", "Rar.exe"):
+        (install / name).touch()
+    archive = tmp_path / ("本" + suffix)
+    archive.touch()
+    resolver = WindowsFileAssociationResolver(
+        query=lambda ext, verb: str(install / associated) if ext == ".rar" else None,
+        platform_name="win32",
+    )
+    locator = WinRARLocator(association_resolver=resolver, environment={}, which=lambda _: None)
+    registry = ArchiveBackendRegistry(
+        association_resolver=resolver, winrar_locator=locator,
+        seven_zip_locator=SevenZipLocator(application_dir=tmp_path, environment={}, which=lambda _: None),
+    )
+    backend = registry.backend_for_path(archive)
+    calls = []
+    available = False
+    outputs = {"-iver": b"7.13", "lb": "画像/01.png\r\n".encode(), "p": image_bytes()}
+
+    def run(self, arguments, **kwargs):
+        name = Path(self.executable_path).name
+        calls.append((name, arguments[0]))
+        if name == "UnRAR.exe" or not available:
+            raise ArchiveBackendError(ArchiveErrorCode.BACKEND_NOT_FOUND)
+        return WinRARProcessResult(tuple(arguments), 0, outputs[arguments[0]], b"", 0)
+
+    monkeypatch.setattr(WinRARProcessRunner, "run", run)
+    probes = [("UnRAR.exe", "-iver"), ("Rar.exe", "-iver")]
+    try:
+        with pytest.raises(ImageSourceError) as exc:
+            create_image_source(archive, archive_backend_registry=registry)
+        assert exc.value.code == ArchiveErrorCode.BACKEND_NOT_FOUND.value
+        assert calls == probes
+        available = True
+        for _ in range(2):
+            assert registry.backend_for_path(archive) is backend
+            source, _selected = create_image_source(archive, archive_backend_registry=registry)
+            try:
+                assert source.list_images() == ["画像/01.png"]
+                with source.open_image("画像/01.png") as image:
+                    assert image.getpixel((0, 0)) == (255, 0, 0)
+            finally:
+                source.close()
+        assert locator.locate(extension=suffix).executable_path == str(install / "Rar.exe")
+        assert calls == probes * 2 + [("Rar.exe", "lb"), ("Rar.exe", "p")] * 2
+    finally:
+        registry.close()
 
 
 class FakeBackend:

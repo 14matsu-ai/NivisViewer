@@ -7,6 +7,8 @@ from uuid import UUID
 
 import pytest
 
+from app import windows_app_id
+from app.version import APP_USER_MODEL_ID
 from app.windows_fullscreen import (
     FULLSCREEN_POSITION_FLAGS, WindowsFullscreenAdapter,
     WindowsTaskbarFullscreenAdapter, _Guid, _MonitorInfo,
@@ -19,6 +21,62 @@ class Function:
 
     def __call__(self, *args):
         return self.call(*args)
+
+
+@pytest.mark.parametrize("initialized", [0, 1, -2147417850])
+def test_window_taskbar_properties_and_cleanup(monkeypatch, initialized):
+    module = windows_app_id
+    exe = r"C:\日本語 フォルダ\NivisViewer.exe"
+    calls = []
+    fail = set()
+    convention = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
+    ptr = ctypes.c_void_p
+
+    @convention(wintypes.ULONG, ptr)
+    def release(_this):
+        calls.append("release")
+        return 0
+
+    @convention(ctypes.c_long, ptr, ctypes.POINTER(module._PropertyKey), ctypes.POINTER(module._PropVariant))
+    def write(_this, key, value):
+        prop = key.contents
+        calls.append((prop.pid, value.contents.vt, value.contents.text))
+        return -1 if prop.pid in fail else 0
+
+    table = (ptr * 7)()
+    table[2], table[6] = ctypes.cast(release, ptr), ctypes.cast(write, ptr)
+    interface = ctypes.pointer(ctypes.cast(table, ctypes.POINTER(ptr)))
+    hwnd = 0x123456789
+
+    def get_store(window, iid, output):
+        assert window == hwnd
+        assert bytes(iid) == UUID("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99").bytes_le
+        ctypes.cast(output, ctypes.POINTER(ptr))[0] = ctypes.cast(interface, ptr)
+        return 0
+
+    api = SimpleNamespace(
+        CoInitializeEx=Function(lambda *_: initialized),
+        CoUninitialize=Function(lambda: calls.append("uninit")),
+        SHGetPropertyStoreForWindow=Function(get_store),
+    )
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name: api, raising=False)
+    monkeypatch.setattr(ctypes, "WINFUNCTYPE", convention, raising=False)
+    assert ctypes.sizeof(module._PropertyKey) == 20
+    assert ctypes.sizeof(module._PropVariant) == 8 + 2 * ctypes.sizeof(ptr)
+    assert bytes(module._APP_MODEL) == UUID("9f4c2855-9f79-4b39-a8d0-e1d42de1d5f3").bytes_le
+    end = ["release", "uninit"] if initialized >= 0 else ["release"]
+    assert module.set_taskbar_identity(hwnd, exe)
+    properties = [(2, 31, f'"{exe}"'), (4, 31, "NivisViewer"), (3, 31, f"{exe},-101"), (5, 31, APP_USER_MODEL_ID)]
+    assert calls == properties + end
+    assert api.SHGetPropertyStoreForWindow.argtypes[0] is wintypes.HWND
+    calls.clear()
+    fail.add(3)
+    assert not module.set_taskbar_identity(hwnd, exe)
+    assert calls == properties[:3] + [(4, 0, None), (2, 0, None)] + end
+    calls.clear()
+    assert not module.set_taskbar_identity(hwnd, None)
+    assert calls == [(pid, 0, None) for pid in (5, 3, 4, 2)] + end
 
 
 @pytest.mark.parametrize("same", [False, True])

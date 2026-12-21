@@ -383,6 +383,7 @@ def test_queue_uses_recycle_only_and_reports_actual_outcomes(tmp_path, qapp, mon
     trash = tmp_path / 'bin'
     trash.mkdir()
     calls = []
+    session = []
 
     class WindowsAdapter(windows_recycle_bin.WindowsRecycleBin):
         available = True
@@ -392,10 +393,11 @@ def test_queue_uses_recycle_only_and_reports_actual_outcomes(tmp_path, qapp, mon
 
     class Shell:
         def __enter__(self):
+            session.append('open')
             return self
 
         def __exit__(self, *_exc):
-            pass
+            session.append('close')
 
         def recycle(self, path, identity, *, cancelled):
             assert identity.still_at(path) and not cancelled.is_set()
@@ -419,13 +421,14 @@ def test_queue_uses_recycle_only_and_reports_actual_outcomes(tmp_path, qapp, mon
         assert queue.wait_for_done()
         result = queue.history[-1]
         assert result.cancelled is (failure == 'shell_cancelled')
+        assert session == ['open', 'close']
         assert paths[0].exists()
         if failure == 'shell_cancelled':
             assert calls == [paths[0]] and paths[1].exists()
+            assert not any(update.removed_sources for update in progress)
         else:
             assert calls == list(paths) and not paths[1].exists()
-            assert progress[-1].removed_sources == (str(paths[1]),)
-        assert not progress[0].removed_sources
+            assert tuple(path for update in progress for path in update.removed_sources) == (str(paths[1]),)
         if failure == 'replacement_after_call':
             assert paths[0].read_text(encoding='utf-8') == 'replacement'
             assert result.items[0].success and not result.items[0].source_removed

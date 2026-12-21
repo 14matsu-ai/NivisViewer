@@ -2,6 +2,7 @@
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
+from queue import SimpleQueue
 import ctypes
 from threading import Event
 
@@ -10,11 +11,14 @@ import pytest
 from app import windows_file_operations as shell
 from app.file_operation_identity import FileIdentity
 from app.file_operation_plan import FileOperationPlanner
+from app.file_operation_queue import FileOperationQueue
 from app.file_operation_service import (
     FileCollisionPolicy,
+    FileOperationItemResult,
     FileOperationKind,
     FileOperationProgress,
     FileOperationRequest,
+    FileOperationResult,
     FileOperationService,
 )
 from app.metadata_store import MetadataStore
@@ -266,4 +270,42 @@ def test_browser_removes_recycled_row_on_progress_without_scan(tmp_path, qapp, m
         assert window.selected_file_operation_paths() == (str(second),)
     finally:
         window._active_file_operation_id = None
+        close_window(window, coordinator, qapp)
+
+
+def test_recycle_queue_updates_browser_once_and_keeps_a_recreated_path(tmp_path, qapp, monkeypatch):
+    removed_a, removed_b, recreated, survivor = _create(tmp_path / 'books', '1.txt', '2.txt', '3.txt', '4.txt')
+    window, coordinator = make_window(tmp_path, qapp, removed_a.parent)
+    queue = FileOperationQueue()
+    try:
+        select_paths(window, [removed_a, recreated, survivor])
+        window._active_file_operation_id = 7
+        mailbox = SimpleQueue()
+        queue._recycle_mailbox = mailbox
+        for count, path in enumerate((removed_a, removed_b, recreated), 1):
+            mailbox.put(FileOperationProgress(7, FileOperationKind.RECYCLE, count, 3, removed_sources=(str(path),)))
+        result = FileOperationResult(FileOperationKind.RECYCLE, (
+            FileOperationItemResult(str(removed_a), None, True, source_removed=True),
+            FileOperationItemResult(str(removed_b), None, True, source_removed=True),
+            FileOperationItemResult(str(recreated), None, True, source_exists_after=True),
+        ), request_id=7)
+        mailbox.put(result)
+        updates = []
+        resets = []
+        window.item_model.modelReset.connect(lambda: resets.append(True))
+        queue.operation_progress.connect(updates.append)
+        queue.operation_progress.connect(window._on_file_operation_progress)
+        monkeypatch.setattr(queue, '_on_execution_completed', updates.append)
+        monkeypatch.setattr(window, 'refresh_current_folder', lambda: pytest.fail('Progress must not rescan'))
+
+        queue._poll_recycle()
+        assert len(resets) == 1
+        progress, completion = updates
+        assert progress.completed == 3 and progress.removed_sources == (str(removed_a), str(removed_b))
+        assert completion == result and queue._recycle_mailbox is None
+        assert [item.path for item in window.item_model.items] == [recreated, survivor]
+        assert window.selected_file_operation_paths() == (str(recreated), str(survivor))
+    finally:
+        window._active_file_operation_id = None
+        queue.close()
         close_window(window, coordinator, qapp)

@@ -461,20 +461,29 @@ def test_pdf_unavailable_snapshot_is_cached() -> None:
 def test_diagnostics_reads_cached_pdf_state_without_queueing(
     tmp_path: Path,
     qapp: QApplication,
+    monkeypatch,
 ) -> None:
     backend = PdfBackend()
     service = PdfiumService(backend, auto_probe=False)
-    before = service.pending_count
-    started = monotonic()
-    dialog = DiagnosticsDialog(tmp_path, pdfium_service=service)
-    dialog.show()
-    qapp.processEvents()
-    assert monotonic() - started < 0.1
-    assert service.pending_count == before
-    assert backend.availability_calls == 0
-    assert "PDF: 未確認" in dialog.text_edit.toPlainText()
-    dialog.close()
-    service.shutdown(wait_seconds=1)
+    dialog = None
+    submissions = []
+    try:
+        with monkeypatch.context() as patch:
+            def reject_submission(*args, **kwargs):
+                submissions.append(True)
+                pytest.fail("Opening diagnostics must only read cached PDF state")
+
+            patch.setattr(service, "_submit", reject_submission)
+            dialog = DiagnosticsDialog(tmp_path, pdfium_service=service)
+            dialog.show()
+            assert dialog.isVisible()
+            assert "PDF: 未確認" in dialog.text_edit.toPlainText()
+            assert not submissions and service.pending_count == 0
+            assert backend.availability_calls == 0
+    finally:
+        if dialog is not None:
+            dialog.close()
+        assert service.shutdown(wait_seconds=1)
 
 
 def test_open_diagnostics_updates_from_cached_async_result(
@@ -507,30 +516,27 @@ def test_diagnostics_opens_while_render_queue_is_blocked(
     render_release = Event()
     backend = PdfBackend(render_release=render_release)
     service = PdfiumService(backend)
-    deadline = monotonic() + 2
-    while (
-        service.availability_snapshot.state is PdfAvailabilityState.CHECKING
-        and monotonic() < deadline
-    ):
-        sleep(0.005)
-    executor = ThreadPoolExecutor(max_workers=1)
-    future = executor.submit(
-        service.render_page,
-        PdfRenderRequest("doc", 0, 1, 1),
-    )
-    assert backend.render_started.wait(1)
-    before_pending = service.pending_count
-    started = monotonic()
-    dialog = DiagnosticsDialog(tmp_path, pdfium_service=service)
-    dialog.show()
-    qapp.processEvents()
-    assert monotonic() - started < 0.1
-    assert service.pending_count == before_pending
-    render_release.set()
-    future.result(timeout=2)
-    executor.shutdown()
-    dialog.close()
-    service.shutdown(wait_seconds=1)
+    dialog = None
+    try:
+        assert wait_until(qapp, lambda: service.availability_snapshot.state is PdfAvailabilityState.AVAILABLE)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(service.render_page, PdfRenderRequest("doc", 0, 1, 1))
+            try:
+                assert backend.render_started.wait(1)
+                before_pending = service.pending_count
+                dialog = DiagnosticsDialog(tmp_path, pdfium_service=service)
+                dialog.show()
+                assert dialog.isVisible()
+                assert "PDF: 利用可能" in dialog.text_edit.toPlainText()
+                assert not future.done()
+                assert service.pending_count == before_pending
+            finally:
+                render_release.set()
+            future.result(timeout=2)
+    finally:
+        if dialog is not None:
+            dialog.close()
+        assert service.shutdown(wait_seconds=1)
 
 
 class BlockingOperationService:

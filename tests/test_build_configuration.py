@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from scripts.verify_portable_build import verify, audit_runtime_files
+from scripts.verify_portable_build import verify, audit_icon_groups, audit_runtime_files
 from scripts.portable_build_policy import prepare_binaries
 
 
@@ -101,7 +101,40 @@ def test_spec_is_windowed_onedir_and_contains_portable_resources():
     assert "portable.flag" in text
     assert "assets/icons" in text
     assert "icon=str(app_icon)" in text
+    assert '("IDI_ICON1", TASKBAR_ICON_RESOURCE_ID)' in text
     assert "COLLECT(" in text
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PE resource API")
+def test_portable_icon_groups_share_the_same_images(tmp_path, monkeypatch):
+    # PyInstaller queries the Windows version on import via the shell.
+    monkeypatch.setattr("platform.win32_ver", lambda: ("11", "10.0", "", ""))
+    installer = pytest.importorskip("PyInstaller")
+    import pefile
+    from PyInstaller.utils.win32 import icon, winresource
+
+    # Use a disposable PE as data. Never start the bootloader.
+    bootloader = Path(installer.__file__).parent / "bootloader" / installer.PLATFORM / "runw.exe"
+    target = tmp_path / "NivisViewer.exe"
+    target.write_bytes(bootloader.read_bytes())
+    winresource.remove_all_resources(str(target))
+    source = str(ROOT / "assets" / "icons" / "nivisviewer.ico")
+    icon.CopyIcons_FromIco(str(target), [source])
+    with pefile.PE(str(target)) as pe:
+        assert "missing Qt icon group IDI_ICON1" in audit_icon_groups(pe)[0]
+
+    ico = icon.IconFile(source)
+    for first_id in (2, 1):
+        group = ico.grp_icon_dir() + ico.grp_icondir_entries(first_id)
+        winresource.add_or_update_resource(str(target), group, icon.RT_GROUP_ICON, ["IDI_ICON1"], [0])
+        with pefile.PE(str(target)) as pe:
+            if first_id == 2:
+                assert "differs from icon group 1" in audit_icon_groups(pe)[0]
+            else:
+                assert "taskbar icon group 101" in audit_icon_groups(pe)[0]
+    winresource.add_or_update_resource(str(target), group, icon.RT_GROUP_ICON, [101], [0])
+    with pefile.PE(str(target)) as pe:
+        assert audit_icon_groups(pe) == []
 
 
 def test_build_dependency_is_separate_from_runtime():

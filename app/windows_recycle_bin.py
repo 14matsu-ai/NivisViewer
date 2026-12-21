@@ -7,8 +7,10 @@ from .windows_file_operations import RecycleOnly
 
 import ctypes
 import os
+from contextlib import ExitStack, contextmanager, nullcontext
 from ctypes import wintypes
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Protocol
 
@@ -116,6 +118,24 @@ class WindowsRecycleBin:
         return RecycleBinResult(True)
 
     def recycle_confirmed(self, path: str, identity: FileIdentity, *, cancelled=None) -> RecycleBinResult:
+        return self._recycle_confirmed(path, identity, cancelled=cancelled, shell_context=RecycleOnly)
+
+    @contextmanager
+    def confirmed_batch(self):
+        # Keep the COM apartment and Recycle Bin destination on this worker
+        # for the request. The transfer provider still checks each source.
+        with ExitStack() as owned:
+            shell = None
+
+            def use_shell():
+                nonlocal shell
+                if shell is None:
+                    shell = owned.enter_context(RecycleOnly())
+                return nullcontext(shell)
+
+            yield partial(self._recycle_confirmed, shell_context=use_shell)
+
+    def _recycle_confirmed(self, path, identity, *, cancelled, shell_context) -> RecycleBinResult:
         if not self.available:
             return RecycleBinResult(
                 False, error_code="api_unavailable",
@@ -126,7 +146,7 @@ class WindowsRecycleBin:
                 raise OSError('source_changed_or_unsupported')
             if cancelled is not None and cancelled.is_set():
                 raise InterruptedError('recycle_cancelled')
-            with RecycleOnly() as shell:
+            with shell_context() as shell:
                 shell.recycle(path, identity, cancelled=cancelled)
         except InterruptedError:
             return RecycleBinResult(

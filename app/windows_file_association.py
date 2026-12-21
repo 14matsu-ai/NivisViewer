@@ -229,6 +229,11 @@ class WindowsFileAssociationResolver:
         key: tuple[str, str],
         result: FileAssociationResult,
     ) -> FileAssociationResult:
+        # A transient lookup failure must not block WinRAR discovery on reopen.
+        if key[0] in {".rar", ".cbr"} and result.error_code in {
+            "association_not_found", "executable_not_found",
+        }:
+            return result
         with self._lock:
             self._cache[key] = result
         return result

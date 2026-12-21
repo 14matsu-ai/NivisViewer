@@ -32,6 +32,7 @@ from .archive_backend import (
     MAX_IMAGE_ENTRY_BYTES,
     select_image_entries,
 )
+from .archive_backend_registry import list_archive_with_reader
 from .supported_formats import (
     ARCHIVE_EXTENSIONS,
     ENABLED_BOOK_FILE_EXTENSIONS as BOOK_FILE_EXTENSIONS,
@@ -2246,8 +2247,10 @@ class SevenZipImageSource(ImageSource):
         )
         try:
             if listing_snapshot is None:
-                listing = backend.list_entries(
-                    str(self.source_path),
+                # Keep this open and its thumbnail forks on the same reader
+                # when another Viewer reopens the path with a different CLI.
+                listing, self.backend = list_archive_with_reader(
+                    backend, str(self.source_path),
                     cancel_token=cancel_token,
                 )
                 entries = tuple(

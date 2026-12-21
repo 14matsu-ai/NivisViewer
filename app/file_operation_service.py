@@ -13,6 +13,7 @@ import stat
 import time
 import uuid
 import zipfile
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
@@ -340,15 +341,10 @@ class FileOperationService:
         ):
             return self._execute_shell_move(request, cancel_event, progress)
 
-        approved_recycle = request.operation is FileOperationKind.RECYCLE and request.planned_sources is not None
-        if approved_recycle and not request.has_confirmed_recycle_sources:
-            return FileOperationResult(
-                request.operation, tuple(self._source_changed(path, request.operation) for path in request.source_paths),
-                request_id=request.request_id, operation_id=request.operation_id,
-            )
+        if request.operation is FileOperationKind.RECYCLE and request.planned_sources is not None:
+            return self._execute_confirmed_recycle(request, cancel_event, progress)
         try:
-            sources = (request.source_paths if approved_recycle
-                       else self._prepare_sources(request.source_paths, cancelled=cancel_event))
+            sources = self._prepare_sources(request.source_paths, cancelled=cancel_event)
         except SourcePreparationCancelled:
             return FileOperationResult(
                 request.operation, (), cancelled=True, request_id=request.request_id,
@@ -379,7 +375,6 @@ class FileOperationService:
             force: bool = False,
             item_start_bytes: int = 0,
             item_total_bytes: int | None = None,
-            removed_sources: tuple[str, ...] = (),
         ) -> None:
             nonlocal bytes_completed, last_emit
             nonlocal last_speed_sample_at, last_speed_sample_bytes, ewma_speed
@@ -453,7 +448,6 @@ class FileOperationService:
                         0,
                         bytes_completed - item_start_bytes,
                     ),
-                    removed_sources=removed_sources,
                 )
             )
             last_emit = now
@@ -482,13 +476,7 @@ class FileOperationService:
                     item_start_bytes=item_start_bytes,
                     item_total_bytes=item_total_bytes,
                 )
-                if approved_recycle:
-                    identity = planned_sources.get(source)
-                    item = (self._recycle_item(source, identity, cancelled=cancel_event)
-                            if identity is not None and identity.is_normal and identity.still_at(source)
-                            and not FileOperationArtifactPolicy.is_internal_operation_artifact(source)
-                            else self._source_changed(source, request.operation))
-                elif request.operation is FileOperationKind.MOVE and request.planned_sources is not None:
+                if request.operation is FileOperationKind.MOVE and request.planned_sources is not None:
                     identity = planned_sources.get(source)
                     if identity is None or not identity.still_at(source):
                         item = self._source_changed(source, request.operation)
@@ -529,8 +517,6 @@ class FileOperationService:
                 bytes_completed += item_total_bytes
             results.append(item)
             self._byte_progress = None
-            if approved_recycle and item.error_code == FileOperationErrorCode.CANCELLED.value:
-                was_cancelled = True
             if progress is not None:
                 emit_byte_progress(
                     0,
@@ -540,24 +526,66 @@ class FileOperationService:
                     force=True,
                     item_start_bytes=item_start_bytes,
                     item_total_bytes=item_total_bytes,
-                    removed_sources=(source,) if approved_recycle and item.success and item.source_removed else (),
                 )
             if was_cancelled:
                 break
-        if approved_recycle:
-            # A later item can take time. A path taken out of the Browser
-            # during progress may have been reused by completion.
-            for index, item in enumerate(results):
-                if item.source_removed and item.source_path:
-                    exists = self._recycle_source_exists(item.source_path)
-                    if exists is not False:
-                        results[index] = replace(item, source_exists_after=exists, source_removed=False)
         return FileOperationResult(
             request.operation,
             tuple(results),
             cancelled=was_cancelled or cancel_event.is_set(),
             request_id=request.request_id,
             operation_id=request.operation_id,
+        )
+
+    def _execute_confirmed_recycle(self, request, cancelled, progress):
+        if not request.has_confirmed_recycle_sources:
+            return FileOperationResult(
+                request.operation, tuple(self._source_changed(path, request.operation) for path in request.source_paths),
+                request_id=request.request_id, operation_id=request.operation_id,
+            )
+
+        sources = request.planned_sources
+        results = []
+        failed = 0
+        was_cancelled = False
+        session = getattr(self.recycle_bin, 'confirmed_batch', None)
+        with (session() if callable(session) else nullcontext()) as recycle_confirmed:
+            for source, identity in sources:
+                if cancelled.is_set():
+                    break
+                try:
+                    if (identity is None or not identity.is_normal or not identity.still_at(source)
+                            or FileOperationArtifactPolicy.is_internal_operation_artifact(source)):
+                        item = self._source_changed(source, request.operation)
+                    else:
+                        item = self._recycle_item(source, identity, cancelled=cancelled,
+                                                  recycle_confirmed=recycle_confirmed)
+                except _OperationCancelled:
+                    item = self._failure(source, None, FileOperationErrorCode.CANCELLED,
+                                         tr('操作がキャンセルされました'), operation=request.operation)
+                except BaseException as exc:
+                    item = self._exception_failure(source, None, exc, operation=request.operation)
+                results.append(item)
+                failed += not item.success
+                if progress is not None:
+                    progress(FileOperationProgress(
+                        request.request_id, request.operation, len(results), len(sources), source,
+                        failed=failed, operation_id=request.operation_id,
+                        removed_sources=(source,) if item.success and item.source_removed else (),
+                    ))
+                if item.error_code == FileOperationErrorCode.CANCELLED.value:
+                    was_cancelled = True
+                    break
+
+        # A path removed during progress may have been reused by completion.
+        for index, item in enumerate(results):
+            if item.source_removed and item.source_path:
+                exists = self._recycle_source_exists(item.source_path)
+                if exists is not False:
+                    results[index] = replace(item, source_exists_after=exists, source_removed=False)
+        return FileOperationResult(
+            request.operation, tuple(results), cancelled=was_cancelled or cancelled.is_set(),
+            request_id=request.request_id, operation_id=request.operation_id,
         )
 
     def _source_changed(self, path: str, operation: FileOperationKind) -> FileOperationItemResult:
@@ -1095,10 +1123,12 @@ class FileOperationService:
 
     def _recycle_item(
         self, source: str, identity: FileIdentity | None = None, *, cancelled: Event | None = None,
+        recycle_confirmed=None,
     ) -> FileOperationItemResult:
         if cancelled is not None and cancelled.is_set():
             raise _OperationCancelled
-        recycle_confirmed = getattr(self.recycle_bin, 'recycle_confirmed', None)
+        if recycle_confirmed is None:
+            recycle_confirmed = getattr(self.recycle_bin, 'recycle_confirmed', None)
         result = (recycle_confirmed(source, identity, cancelled=cancelled)
                   if identity is not None and callable(recycle_confirmed)
                   else self.recycle_bin.recycle(source))

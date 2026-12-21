@@ -51,6 +51,54 @@ def start(preparation, item):
     preparation._start()
 
 
+def test_prepared_rar_keeps_7zip_when_second_viewer_recovers_winrar(tmp_path, qapp):
+    from app.archive_backend import ArchiveErrorCode
+    from app.archive_backend_registry import ArchiveBackendRegistry
+    from app.windows_file_association import WindowsFileAssociationResolver
+    from tests.test_application_controller import close_controller, make_controller
+    from tests.test_external_archive_viewer import ViewerBackend
+
+    archive = tmp_path / "同じ本.rar"
+    archive.touch()
+    stat = archive.stat()
+    item = BrowserItem(archive.name, archive, BrowserItemKind.ARCHIVE, stat.st_mtime,
+                       stat.st_size, stat.st_mtime_ns)
+    winrar = ViewerBackend(failure=ArchiveErrorCode.BACKEND_NOT_FOUND, pages=8)
+    seven = ViewerBackend(pages=8)
+    controller = make_controller(tmp_path, qapp)
+    try:
+        controller.archive_backend_registry = ArchiveBackendRegistry(
+            winrar_backend=winrar, seven_zip_backend=seven,
+            association_resolver=WindowsFileAssociationResolver(query=lambda *_: None),
+        )
+        controller.config.apply({"show_page_list": False, "book_open_position": "first_page"})
+        preparation = controller.book_preparation
+        start(preparation, item)
+        assert wait_until(qapp, lambda: preparation.ready, timeout=5)
+        prepared = preparation.session.source
+        assert seven.read_calls > 0 and winrar.read_calls == 0
+        winrar.failure = None
+        first = controller.open_path(archive)
+        assert wait_until(qapp, lambda: bool(first.viewer.displayed_page_indexes), timeout=5)
+        assert first.book_session.source is prepared
+        assert winrar.list_calls == seven.list_calls == 1
+        second = controller.open_path(archive, open_in_new_window=True)
+        assert wait_until(qapp, lambda: bool(second.viewer.displayed_page_indexes), timeout=5)
+        assert first is not second
+        assert winrar.list_calls == 2 and seven.list_calls == 1
+        assert winrar.read_calls > 0
+        assert second.book_session.source.backend is winrar
+        assert prepared.backend is seven
+        first.next_page(input_kind=NavigationInputKind.WHEEL)
+        assert wait_until(qapp, lambda: 1 in first.viewer.displayed_page_indexes, timeout=5)
+    finally:
+        try:
+            # Both windows can still have prefetch work in flight.
+            assert wait_until(qapp, controller._prepare_viewers_for_shutdown, timeout=5)
+        finally:
+            close_controller(controller, qapp)
+
+
 @pytest.mark.parametrize('decoding', [False, True])
 def test_filename_change_releases_selected_and_retiring_archive(tmp_path, qapp, target, monkeypatch, decoding):
     item = make_book(tmp_path)

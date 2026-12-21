@@ -9,7 +9,8 @@ from time import monotonic
 from threading import Event
 
 import pytest
-from PySide6.QtCore import QItemSelectionModel, QPoint, QTimer, Qt
+from PySide6.QtCore import QEvent, QItemSelectionModel, QPoint, QPointF, QTimer, Qt
+from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLineEdit, QMenu, QMessageBox
 
@@ -459,44 +460,46 @@ def test_folder_thumbnail_rating_hover_left_click_and_middle_clear(
     source = folder / "Hover Folder"
     source.mkdir(parents=True)
     window, coordinator = make_window(tmp_path, qapp, folder)
-    select_paths(window, [source])
 
     def star_position(path: Path, rating: int) -> QPoint:
         index = window.item_model.index(window.item_model.row_for_path(path), 0)
         cell = window.list_view.visualRect(index)
-        overlay = window.item_delegate.rating_overlay_rect(cell)
+        font = window.list_view.font()
+        overlay = window.item_delegate.rating_overlay_rect(cell, font)
         for x in range(overlay.left(), overlay.right() + 1):
             position = QPoint(x, overlay.center().y())
-            if window.item_delegate.rating_at_position(cell, position) == rating:
+            if window.item_delegate.rating_at_position(cell, position, font) == rating:
                 return position
         raise AssertionError(f"star {rating} has no hit position")
 
-    position = star_position(source, 3)
-    QTest.mouseMove(window.list_view.viewport(), position)
-    qapp.processEvents()
-    source_index = window.item_model.index(
-        window.item_model.row_for_path(source),
-        0,
-    )
-    assert window.item_model.data(
-        source_index,
-        window.item_model.RatingPreviewRole,
-    ) == 3
+    try:
+        select_paths(window, [source])
+        position = star_position(source, 3)
+        viewport = window.list_view.viewport()
+        assert viewport.hasMouseTracking()
+        # Deliver the move through the viewport's event filters independent
+        # of the offscreen platform's global cursor and window stacking.
+        qapp.sendEvent(viewport, QMouseEvent(
+            QEvent.Type.MouseMove,
+            QPointF(position),
+            QPointF(viewport.mapToGlobal(position)),
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        ))
+        source_index = window.item_model.index(window.item_model.row_for_path(source), 0)
+        assert window.item_model.data(source_index, window.item_model.RatingPreviewRole) == 3
 
-    QTest.mouseClick(window.list_view.viewport(), Qt.MouseButton.LeftButton, pos=position)
-    finish_operation(window, coordinator, qapp)
-    rated = folder / "Hover Folder {zpi$r=3}"
-    assert rated.is_dir()
+        QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=position)
+        finish_operation(window, coordinator, qapp)
+        rated = folder / "Hover Folder {zpi$r=3}"
+        assert rated.is_dir()
 
-    clear_position = star_position(rated, 3)
-    QTest.mouseClick(
-        window.list_view.viewport(),
-        Qt.MouseButton.MiddleButton,
-        pos=clear_position,
-    )
-    finish_operation(window, coordinator, qapp)
-    assert source.is_dir()
-    close_window(window, coordinator, qapp)
+        QTest.mouseClick(viewport, Qt.MouseButton.MiddleButton, pos=star_position(rated, 3))
+        finish_operation(window, coordinator, qapp)
+        assert source.is_dir()
+    finally:
+        close_window(window, coordinator, qapp)
 
 
 def test_folder_context_menu_rating_action_is_enabled(

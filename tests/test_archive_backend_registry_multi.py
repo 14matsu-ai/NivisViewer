@@ -8,6 +8,7 @@ import pytest
 from app.archive_backend import (
     ArchiveBackend,
     ArchiveBackendError,
+    ArchiveEntry,
     ArchiveErrorCode,
     ArchiveListing,
 )
@@ -144,6 +145,50 @@ def test_auto_retries_one_alternative_only_for_retryable_errors(
     listing = selected.backend_for_path("book.rar").list_entries("book.rar")  # type: ignore[union-attr]
     assert listing.archive_type == "seven_zip"
     assert winrar.list_calls == seven_zip.list_calls == 1
+
+
+@pytest.mark.parametrize("suffix", [".rar", ".cbr"])
+@pytest.mark.parametrize("first_failure, recovered, expected, attempts", [
+    (ArchiveErrorCode.BACKEND_NOT_FOUND, True, "winrar", 2),
+    (ArchiveErrorCode.BACKEND_NOT_FOUND, False, "seven_zip", 2),
+    (ArchiveErrorCode.UNSUPPORTED_ARCHIVE, True, "seven_zip", 1),
+])
+def test_rar_reopen_keeps_each_listing_bound_to_its_reader(
+    tmp_path, suffix, first_failure, recovered, expected, attempts,
+):
+    class Pages(FakeBackend):
+        def list_entries(self, archive_path, *, cancel_token=None):
+            super().list_entries(archive_path, cancel_token=cancel_token)
+            entry = ArchiveEntry("01.png", None, None, False, False)
+            return ArchiveListing(archive_path, (entry,), self.name, False, False)
+
+    archive = tmp_path / ("同じ書庫" + suffix)
+    archive.touch()
+    winrar, seven = Pages("winrar", first_failure), Pages("seven_zip")
+    backends = registry(winrar, seven, kinds={suffix: "winrar"})
+    backend = backends.backend_for_path(archive)
+    sources = []
+    try:
+        first = SevenZipImageSource(archive, backend=backend)
+        sources.append(first)
+        assert first.listing.archive_type == "seven_zip"
+        assert backend.read_entry(str(archive), "01.png") == b"seven_zip"
+        if recovered:
+            winrar.failure = None
+        second = SevenZipImageSource(archive, backend=backend)
+        sources.append(second)
+        fork = first.fork_for_thumbnail()
+        sources.append(fork)
+        assert second.listing.archive_type == expected
+        assert second.read_animation_payload("01.png") == expected.encode()
+        assert first.read_animation_payload("01.png") == b"seven_zip"
+        assert fork.read_animation_payload("01.png") == b"seven_zip"
+        assert winrar.list_calls == attempts
+        assert seven.list_calls == (1 if expected == "winrar" else 2)
+    finally:
+        for source in sources:
+            source.close()
+        backends.close()
 
 
 @pytest.mark.parametrize(

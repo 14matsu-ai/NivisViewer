@@ -132,9 +132,12 @@ class WinRARBackend:
             extension=self._archive_extension,
         )
         with self._lock:
-            self._info = info
-            if info.available and self._runner is None:
+            # Another open may have finished detection while we were probing.
+            if self._info is not None:
+                return self._info
+            if info.available:
                 self._runner = self._runner_factory(info.executable_path)
+                self._info = info
         return info
 
     def _run(self, arguments: list[str], **kwargs) -> WinRARProcessResult:

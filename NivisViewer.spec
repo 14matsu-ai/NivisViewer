@@ -6,8 +6,10 @@ from pathlib import Path
 from PyInstaller.utils.hooks import (
     collect_data_files, collect_dynamic_libs, collect_delvewheel_libs_directory,
 )
+from PyInstaller.utils.win32.icon import IconFile, RT_GROUP_ICON
 
 from app.version import windows_version_info_text
+from app.windows_app_id import TASKBAR_ICON_RESOURCE_ID
 from app.bundled_tools import BUNDLED_SEVEN_ZIP
 from scripts.portable_build_policy import prepare_binaries
 from scripts.python_runtime_policy import require_supported_runtime, validate_release_dependencies
@@ -41,6 +43,11 @@ pypdfium_data = collect_data_files(
     include_py_files=False,
 )
 app_icon = root / "assets" / "icons" / "nivisviewer.ico"
+# Qt uses IDI_ICON1 by name and the taskbar uses a resource ID. Both groups
+# share the RT_ICON images that PyInstaller assigns to its numeric group 1.
+icon_file = IconFile(app_icon)
+qt_icon_group = Path(workpath) / "NivisViewer.grpicon"
+qt_icon_group.write_bytes(icon_file.grp_icon_dir() + icon_file.grp_icondir_entries())
 jxl_data, jxl_binaries = collect_delvewheel_libs_directory(
     "pillow_jxl", libdir_name="pillow_jxl_plugin.libs",
 )
@@ -89,6 +96,10 @@ exe = EXE(
     target_arch="x86_64",
     version=str(version_file),
     icon=str(app_icon),
+    resources=[
+        f"{os.path.relpath(qt_icon_group, root)},{RT_GROUP_ICON},{group},0"
+        for group in ("IDI_ICON1", TASKBAR_ICON_RESOURCE_ID)
+    ],
 )
 
 coll = COLLECT(

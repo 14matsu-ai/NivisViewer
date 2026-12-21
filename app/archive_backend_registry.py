@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
 
@@ -8,6 +9,7 @@ from .archive_backend import (
     ArchiveBackend,
     ArchiveBackendError,
     ArchiveErrorCode,
+    ArchiveListing,
     EXTERNAL_ARCHIVE_EXTENSIONS,
     SEVEN_ZIP_EXTENSIONS,
 )
@@ -24,44 +26,70 @@ _RETRYABLE_BACKEND_ERRORS = {
 }
 
 
-class _FailoverArchiveBackend:
-    """Try one bounded alternative and remember the winner per archive."""
+def list_archive_with_reader(
+    backend: ArchiveBackend, archive_path: str, *, cancel_token=None,
+) -> tuple[ArchiveListing, ArchiveBackend]:
+    """Return the exact reader that produced this listing, even for nested fallback."""
+    if isinstance(backend, _FailoverArchiveBackend):
+        return backend.list_with_reader(archive_path, cancel_token=cancel_token)
+    return backend.list_entries(archive_path, cancel_token=cancel_token), backend
 
-    def __init__(self, primary: ArchiveBackend, alternative: ArchiveBackend) -> None:
+
+@dataclass(frozen=True)
+class _Selection:
+    reader: ArchiveBackend
+    retry_primary: bool
+
+
+class _FailoverArchiveBackend:
+    """Keep the next listing policy separate from readers already handed out."""
+
+    def __init__(
+        self, primary: ArchiveBackend, alternative: ArchiveBackend, *, retry_missing_primary: bool = False,
+    ) -> None:
         self.primary = primary
         self.alternative = alternative
+        self._retry_missing_primary = retry_missing_primary
         self._lock = RLock()
-        self._selected_by_archive: dict[str, ArchiveBackend] = {}
+        self._selected_by_archive: dict[str, _Selection] = {}
 
     def is_available(self) -> bool:
         return self.primary.is_available() or self.alternative.is_available()
 
-    def list_entries(self, archive_path: str, *, cancel_token=None):
+    def list_entries(self, archive_path: str, *, cancel_token=None) -> ArchiveListing:
+        listing, _ = self.list_with_reader(archive_path, cancel_token=cancel_token)
+        return listing
+
+    def list_with_reader(
+        self, archive_path: str, *, cancel_token=None,
+    ) -> tuple[ArchiveListing, ArchiveBackend]:
         key = self._key(archive_path)
         with self._lock:
             selected = self._selected_by_archive.get(key)
-        if selected is not None and (
-            selected is self.alternative
-            or Path(archive_path).suffix.casefold() not in SEVEN_ZIP_EXTENSIONS
-        ):
-            return selected.list_entries(archive_path, cancel_token=cancel_token)
+        if selected is not None and not selected.retry_primary:
+            return list_archive_with_reader(selected.reader, archive_path, cancel_token=cancel_token)
         try:
-            listing = self.primary.list_entries(
-                archive_path,
-                cancel_token=cancel_token,
+            listing, reader = list_archive_with_reader(
+                self.primary, archive_path, cancel_token=cancel_token,
             )
-            winner = self.primary
+            retry_primary = (
+                self._retry_missing_primary
+                or Path(archive_path).suffix.casefold() in SEVEN_ZIP_EXTENSIONS
+            )
         except ArchiveBackendError as exc:
             if exc.code not in _RETRYABLE_BACKEND_ERRORS:
                 raise
-            listing = self.alternative.list_entries(
-                archive_path,
-                cancel_token=cancel_token,
+            listing, reader = list_archive_with_reader(
+                self.alternative, archive_path, cancel_token=cancel_token,
             )
-            winner = self.alternative
+            # A missing CLI can recover between opens. Format incompatibility
+            # belongs to the archive, so keep its successful alternative.
+            retry_primary = (
+                self._retry_missing_primary and exc.code == ArchiveErrorCode.BACKEND_NOT_FOUND
+            )
         with self._lock:
-            self._selected_by_archive[key] = winner
-        return listing
+            self._selected_by_archive[key] = _Selection(reader, retry_primary)
+        return listing, reader
 
     def read_entry(
         self,
@@ -75,7 +103,7 @@ class _FailoverArchiveBackend:
         with self._lock:
             selected = self._selected_by_archive.get(key)
         if selected is not None:
-            return selected.read_entry(
+            return selected.reader.read_entry(
                 archive_path,
                 entry_path,
                 cancel_token=cancel_token,
@@ -216,7 +244,10 @@ class ArchiveBackendRegistry:
             # WinRAR association and automatic standard/PATH discovery both
             # prefer WinRAR, with exactly one safe 7-Zip fallback.
             primary, alternative = winrar, seven_zip
-        wrapper = _FailoverArchiveBackend(primary, alternative)
+        wrapper = _FailoverArchiveBackend(
+            primary, alternative,
+            retry_missing_primary=primary is winrar and extension in {".rar", ".cbr"},
+        )
         self._owned_backends.add(wrapper)
         return wrapper
 

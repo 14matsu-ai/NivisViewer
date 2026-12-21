@@ -631,20 +631,33 @@ class FileOperationQueue(QObject):
 
     def _poll_recycle(self) -> None:
         mailbox = self._recycle_mailbox
+        if mailbox is None:
+            return
+        latest = None
+        result = None
+        removed = []
         for _ in range(128):
-            if mailbox is None or mailbox is not self._recycle_mailbox:
-                return
             try:
                 update = mailbox.get_nowait()
             except Empty:
-                return
+                break
             if isinstance(update, FileOperationResult):
-                self._recycle_timer.stop()
-                self._recycle_mailbox = None
-                self._on_execution_completed(update)
-                return
-            if not self._closed:
-                self.operation_progress.emit(update)
+                result = update
+                break
+            latest = update
+            removed.extend(update.removed_sources)
+        if result is not None:
+            self._recycle_timer.stop()
+            self._recycle_mailbox = None
+            if removed:
+                # Completion has rechecked the paths that might have been
+                # recreated since an earlier item was recycled.
+                gone = {item.source_path for item in result.items if item.success and item.source_removed}
+                removed = [path for path in removed if path in gone]
+        if latest is not None and not self._closed:
+            self.operation_progress.emit(replace(latest, removed_sources=tuple(removed)))
+        if result is not None:
+            self._on_execution_completed(result)
 
     @Slot(object)
     def _on_execution_completed(self, result: FileOperationResult) -> None:

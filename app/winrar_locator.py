@@ -60,18 +60,14 @@ class WinRARLocator:
         extension = extension.casefold()
         cache_key = (explicit.casefold(), extension)
         with self._lock:
-            if not force and cache_key in self._cache:
+            if force:
+                self._cache.pop(cache_key, None)
+            elif cache_key in self._cache:
                 return self._cache[cache_key]
 
         last_error: str | None = None
         seen: set[str] = set()
-        for candidate, source, installation_path in self._candidates(
-            explicit, extension
-        ):
-            console = self._console_candidate(candidate)
-            if console is None:
-                last_error = tr('WinRARの公式コンソールCLIが見つかりません: {p0}', p0=candidate)
-                continue
+        for console, source, installation_path in self._console_candidates(explicit, extension):
             absolute = Path(os.path.abspath(os.path.normpath(os.fspath(console))))
             key = os.path.normcase(str(absolute)).casefold()
             if key in seen:
@@ -79,7 +75,13 @@ class WinRARLocator:
             seen.add(key)
             try:
                 if not absolute.is_file():
-                    last_error = tr('実行ファイルではありません: {p0}', p0=absolute)
+                    # An absent sibling should not mask a failed version probe.
+                    if not last_error:
+                        last_error = (
+                            tr('実行ファイルではありません: {p0}', p0=absolute)
+                            if console == installation_path
+                            else tr('WinRARの公式コンソールCLIが見つかりません: {p0}', p0=installation_path)
+                        )
                     continue
             except OSError as exc:
                 last_error = str(exc)
@@ -92,19 +94,18 @@ class WinRARLocator:
                     info.version_text,
                     None,
                     source,
-                    str(installation_path or candidate),
+                    str(installation_path),
                 )
-                return self._store(cache_key, final)
+                with self._lock:
+                    self._cache[cache_key] = final
+                return final
             last_error = info.error_message
 
-        return self._store(
-            cache_key,
-            WinRARInfo(
-                "",
-                False,
-                None,
-                last_error or tr('WinRARの公式コンソールCLIが見つかりません'),
-            ),
+        return WinRARInfo(
+            "",
+            False,
+            None,
+            last_error or tr('WinRARの公式コンソールCLIが見つかりません'),
         )
 
     def probe(self, executable_path: str | Path) -> WinRARInfo:
@@ -134,21 +135,36 @@ class WinRARLocator:
             self._cache.clear()
         self.association_resolver.reset()
 
+    def _console_candidates(
+        self,
+        explicit: str,
+        extension: str,
+    ) -> Iterable[tuple[Path, str, Path]]:
+        for candidate, source in self._candidates(explicit, extension):
+            name = candidate.name.casefold()
+            if name in {"unrar.exe", "rar.exe"}:
+                yield candidate, source, candidate
+                if source == "association" and name == "unrar.exe":
+                    yield candidate.with_name("Rar.exe"), source, candidate
+            elif name == "winrar.exe":
+                # Exhaust this installation before moving to the next source.
+                for sibling in ("UnRAR.exe", "Rar.exe"):
+                    yield candidate.with_name(sibling), source, candidate
+
     def _candidates(
         self,
         explicit: str,
         extension: str,
-    ) -> Iterable[tuple[Path, str, Path | None]]:
+    ) -> Iterable[tuple[Path, str]]:
         if explicit:
-            yield Path(explicit), "explicit", Path(explicit)
+            yield Path(explicit), "explicit"
 
         association = self.association_resolver.resolve_archive_extension(extension)
         if (
             association.application_kind == "winrar"
             and association.executable_path
         ):
-            associated = Path(association.executable_path)
-            yield associated, "association", associated
+            yield Path(association.executable_path), "association"
 
         roots: list[str] = []
         for variable in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
@@ -156,31 +172,8 @@ class WinRARLocator:
             if value and value.casefold() not in {item.casefold() for item in roots}:
                 roots.append(value)
         for root in roots:
-            candidate = Path(root) / "WinRAR" / "WinRAR.exe"
-            yield candidate, "standard", candidate
+            yield Path(root) / "WinRAR" / "WinRAR.exe", "standard"
 
         located = self._which("WinRAR.exe")
         if located:
-            candidate = Path(located)
-            yield candidate, "path", candidate
-
-    @staticmethod
-    def _console_candidate(candidate: Path) -> Path | None:
-        name = candidate.name.casefold()
-        if name in {"unrar.exe", "rar.exe"}:
-            return candidate
-        if name != "winrar.exe":
-            return None
-        for sibling_name in ("UnRAR.exe", "Rar.exe"):
-            sibling = candidate.with_name(sibling_name)
-            try:
-                if sibling.is_file():
-                    return sibling
-            except OSError:
-                continue
-        return None
-
-    def _store(self, key: tuple[str, str], info: WinRARInfo) -> WinRARInfo:
-        with self._lock:
-            self._cache[key] = info
-        return info
+            yield Path(located), "path"

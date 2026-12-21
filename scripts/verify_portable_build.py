@@ -14,6 +14,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.bundled_tools import BUNDLED_SEVEN_ZIP
+from app.windows_app_id import TASKBAR_ICON_RESOURCE_ID
 
 
 BUNDLED_SEVEN_ZIP_LICENSES = Path("licenses/7-Zip/26.06")
@@ -81,6 +82,29 @@ def audit_runtime_files(bundle: Path, expected_python: str) -> list[str]:
     return errors
 
 
+def audit_icon_groups(pe) -> list[str]:
+    """Check Shell, Qt and taskbar references without running the executable."""
+    groups = {}
+    for resource in getattr(getattr(pe, "DIRECTORY_ENTRY_RESOURCE", None), "entries", ()):
+        if resource.id != 14:  # RT_GROUP_ICON
+            continue
+        for group in resource.directory.entries:
+            key = str(group.name) if group.name is not None else group.id
+            for language in group.directory.entries:
+                if language.id == 0:  # LANG_NEUTRAL
+                    data = language.data.struct
+                    groups[key] = pe.get_data(data.OffsetToData, data.Size)
+    if not groups.get(1):
+        return ["NivisViewer.exe: missing numeric icon group 1"]
+    if not groups.get("IDI_ICON1"):
+        return ["NivisViewer.exe: missing Qt icon group IDI_ICON1"]
+    if groups["IDI_ICON1"] != groups[1]:
+        return ["NivisViewer.exe: IDI_ICON1 differs from icon group 1"]
+    if groups.get(TASKBAR_ICON_RESOURCE_ID) != groups[1]:
+        return [f"NivisViewer.exe: missing or mismatched taskbar icon group {TASKBAR_ICON_RESOURCE_ID}"]
+    return []
+
+
 def audit_native(bundle: Path, expected_python: str, *, system_dir: Path | None = None) -> dict[str, object]:
     """Static PE import presence/version check; never loads or runs a binary."""
     import pefile
@@ -100,6 +124,8 @@ def audit_native(bundle: Path, expected_python: str, *, system_dir: Path | None 
         pe = None
         try:
             pe = pefile.PE(str(path))
+            if path == bundle / "NivisViewer.exe":
+                errors.extend(audit_icon_groups(pe))
             if pe.FILE_HEADER.Machine != 0x8664:
                 errors.append(f"non-x64 binary: {path.relative_to(bundle)}")
             if name == expected_name:

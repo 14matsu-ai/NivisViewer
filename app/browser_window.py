@@ -4369,6 +4369,8 @@ class BrowserWindow(QMainWindow):
             self._show_temporary_status(completion_message)
 
     def _show_recycled_items_removed(self, paths: tuple[str, ...]) -> None:
+        if not paths:
+            return
         removed = {self._path_key(path) for path in paths}
         displayed = self.item_model.source_items
         remaining = [item for item in displayed if self._path_key(item.path) not in removed]
