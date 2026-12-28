@@ -2024,6 +2024,8 @@ def test_closing_pdf_viewer_flushes_document_before_file_operation(
     tmp_path,
     qapp,
 ):
+    from tests.test_application_controller import wait_until
+
     pdf = tmp_path / "open.pdf"
     pdf.write_bytes(b"fake")
     backend = FakeBackend()
@@ -2033,19 +2035,21 @@ def test_closing_pdf_viewer_flushes_document_before_file_operation(
         config_manager=ConfigManager(tmp_path / "config.json"),
         pdfium_service=service,
     )
-    window = controller.open_path(pdf)
-    deadline = time.monotonic() + 3
-    while window.model.total_pages == 0 and time.monotonic() < deadline:
-        qapp.processEvents()
-        time.sleep(0.005)
-    document_id = window.book_session.source.document_id
+    try:
+        window = controller.open_path(pdf)
+        assert wait_until(qapp, lambda: window.model.total_pages > 0, timeout=3)
+        document_id = window.book_session.source.document_id
 
-    assert controller.close_viewers((window,))
-    assert document_id in backend.closed
-    renamed = tmp_path / "renamed.pdf"
-    pdf.rename(renamed)
-    assert renamed.is_file()
-    controller.shutdown()
+        # The first render's completion can still be queued when the page
+        # count becomes visible. Let that callback release the hidden owner.
+        assert wait_until(qapp, lambda: controller.close_viewers((window,)), timeout=3)
+        assert not controller.viewers_using_paths((str(pdf),))
+        assert document_id in backend.closed
+        renamed = tmp_path / "renamed.pdf"
+        pdf.rename(renamed)
+        assert renamed.is_file()
+    finally:
+        assert wait_until(qapp, controller.shutdown, timeout=5)
 
 
 def test_pdf_backend_unavailable_isolated_to_pdf(tmp_path, monkeypatch):

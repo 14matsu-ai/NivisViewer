@@ -16,6 +16,18 @@ from .supported_formats import CREATIVE_PROJECT_EXTENSIONS, PSD_EXTENSIONS
 
 NIVIS_COVER_NAME = "{NivisViewerCoverFile}.jpg"
 ZIPPLA_COVER_NAME = "{ZipPlaCoverFile}.jpg"
+FOLDER_COVER_PRIORITIES = {
+    "image_first": "画像優先",
+    "natural": "画像と動画を同等に扱う",
+    "video_first": "動画優先",
+    "images_only": "動画を使わない",
+}
+
+
+def normalize_folder_cover_priority(value: object) -> str:
+    return value if isinstance(value, str) and value in FOLDER_COVER_PRIORITIES else "image_first"
+
+
 _EXIF_SOFTWARE = "NivisViewer folder cover"
 _COVER_EDGE = 1024
 _write_lock = threading.Lock()

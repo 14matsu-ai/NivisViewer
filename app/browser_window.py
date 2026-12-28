@@ -12,6 +12,7 @@ from .menu_icons import install_text_icon_menu_style, selection_action_icon, set
 
 import os
 from collections import deque
+from concurrent.futures import Future
 import logging
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -194,7 +195,7 @@ from .file_conflict_dialog import ConflictResolutionDialog
 from .file_properties_dialog import FilePropertiesDialog, FilenameSelectionLeftFilter
 from .file_operation_artifact import FileOperationArtifactPolicy
 from .file_operation_coordinator import FileOperationCoordinator
-from .recycle_selection import RecycleSelection
+from .recycle_selection import RecyclePathHolds, RecycleSelection
 from .file_operation_panel import FileOperationPanel
 from .file_operation_plan import ConflictResolution, FileOperationPlan, FileConflictKind
 from .file_operation_service import (
@@ -304,6 +305,15 @@ class _ListViewState:
     anchor_y: int
     vertical_scroll: int
     horizontal_scroll: int
+
+
+@dataclass
+class _PendingRecycle:
+    request: FileOperationRequest
+    affected_paths: tuple[str, ...]
+    generation: int
+    selection_epoch: int
+    flush: Future | None = None
 
 
 @dataclass
@@ -593,6 +603,7 @@ class BrowserWindow(QMainWindow):
         file_operation_coordinator: FileOperationCoordinator | None = None,
         affected_viewers_handler: AffectedViewersHandler | None = None,
         close_affected_viewers_handler: CloseAffectedViewersHandler | None = None,
+        request_recycle_close_handler: CloseAffectedViewersHandler | None = None,
         release_prepared_book_handler: Callable[[tuple[str, ...]], bool] | None = None,
         archive_backend_registry=None,
         pdfium_service=None,
@@ -620,6 +631,7 @@ class BrowserWindow(QMainWindow):
         self._open_path_handler = open_path_handler
         self._affected_viewers_handler = affected_viewers_handler
         self._close_affected_viewers_handler = close_affected_viewers_handler
+        self._request_recycle_close_handler = request_recycle_close_handler
         self._release_prepared_book_handler = release_prepared_book_handler
         self._folder_navigation_handler = folder_navigation_handler
         self._owns_archive_backend_registry = archive_backend_registry is None
@@ -744,6 +756,8 @@ class BrowserWindow(QMainWindow):
                 preview_settings=self.settings,
             )
         self.thumbnail_provider = thumbnail_provider
+        self._recycle_paths = getattr(self.file_operation_coordinator, "recycle_paths", RecyclePathHolds())
+        self.thumbnail_provider.recycle_paths = self._recycle_paths
         self.thumbnail_provider.thumbnail_ready.connect(self._on_thumbnail_ready)
         thumbnail_failed = getattr(self.thumbnail_provider, "thumbnail_failed", None)
         if thumbnail_failed is not None:
@@ -829,6 +843,10 @@ class BrowserWindow(QMainWindow):
         self._recycle_selection = RecycleSelection(self)
         self._recycle_selection.captured.connect(self._confirm_recycle_selection)
         self._recycle_context = None
+        self._pending_recycle: _PendingRecycle | None = None
+        self._recycle_release_timer = QTimer(self)
+        self._recycle_release_timer.setInterval(40)
+        self._recycle_release_timer.timeout.connect(self._resume_pending_recycle)
         self._recycle_scan_generations = {}
         self._active_file_operation_id: int | None = None
         self._close_after_operation = False
@@ -3348,6 +3366,8 @@ class BrowserWindow(QMainWindow):
         return self._capture_recycle_selection(self.selected_file_operation_paths(), confirm=True)
 
     def _capture_recycle_selection(self, paths, *, confirm):
+        if self._pending_recycle is not None:
+            return False
         paths = tuple(str(self._absolute_browser_path(path)) for path in paths
                       if not FileOperationArtifactPolicy.is_internal_operation_artifact(path))
         if self._shutdown_prepared or not self._recycle_selection.start(paths):
@@ -3531,7 +3551,57 @@ class BrowserWindow(QMainWindow):
             new_name=name,
         )
 
+    def discard_pending_recycle(self) -> None:
+        self._recycle_selection.cancel()
+        if self._pending_recycle is not None:
+            request = self._pending_recycle.request
+            self._recycle_paths.release(request.request_id)
+            self._clear_recycle_wait()
+            if not self._shutdown_prepared:
+                self._schedule_thumbnail_requests(0)
+
+    def _clear_recycle_wait(self) -> None:
+        self._recycle_release_timer.stop()
+        self._pending_recycle = None
+        self.cancel_operation_button.hide()
+        self._update_file_action_states()
+        self._update_status(force=True)
+        self._compact_status_bar_if_idle()
+
+    def _resume_pending_recycle(self) -> None:
+        pending = self._pending_recycle
+        if pending is None:
+            return
+        if self._shutdown_prepared or self._close_after_operation or self._close_after_cancel:
+            self.discard_pending_recycle()
+            return
+        # Closing viewers retain their source until all archive workers drain.
+        if self._affected_viewers_handler(pending.affected_paths):
+            pending.flush = None
+            return
+        if pending.flush is None:
+            if not self.thumbnail_provider.release_file_handles(pending.affected_paths, wait_msecs=0):
+                return
+            pending.flush = self.pdfium_service.flush_async()
+            return
+        if not pending.flush.done():
+            return
+        released = (not pending.flush.cancelled() and pending.flush.exception() is None
+                    and pending.flush.result())
+        if not released:
+            self.discard_pending_recycle()
+            self._show_temporary_status(tr('Viewerや書庫の解放を待機中です。少し待ってから再試行してください。'))
+            return
+        # Consume the wait once, retaining the path reservation across enqueue.
+        self._clear_recycle_wait()
+        if not self._submit_file_operation(pending.request, None, pending.generation, pending.selection_epoch):
+            self._recycle_paths.release(pending.request.request_id)
+            self._schedule_thumbnail_requests(0)
+
     def cancel_file_operation(self) -> None:
+        if self._pending_recycle is not None:
+            self.discard_pending_recycle()
+            return
         self._recycle_selection.cancel()
         if self.file_operation_coordinator.busy:
             self.file_operation_coordinator.cancel()
@@ -3577,11 +3647,19 @@ class BrowserWindow(QMainWindow):
             return False
         affected_sources = (tuple(path for path, identity in recycle_sources if identity is not None)
                             if recycle_sources is not None else sources)
-        if operation in {
+        deferred = False
+        if (operation is FileOperationKind.RECYCLE and affected_sources
+                and self._request_recycle_close_handler is not None):
+            closed = self._confirm_and_close_affected_viewers(affected_sources, defer=True)
+            if closed is False:
+                return False
+            deferred = closed is None
+        elif operation in {
             FileOperationKind.RENAME,
             FileOperationKind.MOVE,
             FileOperationKind.RECYCLE,
-        FileOperationKind.UNDO} and affected_sources and not self._confirm_and_close_affected_viewers(affected_sources):
+            FileOperationKind.UNDO,
+        } and affected_sources and not self._confirm_and_close_affected_viewers(affected_sources):
             return False
         if recycle_valid is not None and not recycle_valid():
             return False
@@ -3599,6 +3677,30 @@ class BrowserWindow(QMainWindow):
             FileCollisionPolicy.SKIP,
             planned_sources=recycle_sources,
         )
+        if deferred:
+            if not self._recycle_paths.hold(request, waiting=True):
+                self._show_temporary_status(tr('ファイル操作を開始できません'))
+                return False
+            self._pending_recycle = _PendingRecycle(
+                request, affected_sources, self._scan_generation, self._list_selection_epoch,
+            )
+            self.book_preparation_requested.emit(None)
+            self._recycle_release_timer.start()
+            self._update_file_action_states()
+            self.statusBar().setMaximumHeight(16777215)
+            self.cancel_operation_button.setEnabled(True)
+            self.cancel_operation_button.show()
+            self._show_temporary_status(tr('Viewerや書庫の解放後にごみ箱への移動を続けます。'))
+            return True
+        return self._submit_file_operation(
+            request, clipboard_receipt, self._scan_generation, self._list_selection_epoch,
+        )
+
+    def _submit_file_operation(
+        self, request: FileOperationRequest, clipboard_receipt: ClipboardPasteReceipt | None,
+        generation: int, selection_epoch: int,
+    ) -> bool:
+        operation = request.operation
         if operation is not FileOperationKind.RECYCLE and _FILE_OPERATION_LOG.isEnabledFor(logging.DEBUG):
             _FILE_OPERATION_LOG.debug(
                 "operation boundary browser->coordinator request=%s kind=%s "
@@ -3630,8 +3732,8 @@ class BrowserWindow(QMainWindow):
         )
         self._file_operation_requests[request.request_id] = request
         if operation is FileOperationKind.RECYCLE:
-            self._recycle_scan_generations[request.request_id] = self._scan_generation
-        self._operation_start_epochs[request.request_id] = self._list_selection_epoch
+            self._recycle_scan_generations[request.request_id] = generation
+        self._operation_start_epochs[request.request_id] = selection_epoch
         if clipboard_receipt is not None:
             self._clipboard_paste_receipts[request.request_id] = clipboard_receipt
         self._file_operation_selection_before[request.request_id] = (
@@ -3747,7 +3849,10 @@ class BrowserWindow(QMainWindow):
     def _confirm_and_close_affected_viewers(
         self,
         paths: tuple[str, ...],
-    ) -> bool:
+        *,
+        defer: bool = False,
+    ) -> bool | None:
+        """Return None only for an accepted asynchronous recycle close."""
         if self._affected_viewers_handler is None:
             return True
         viewers = self._affected_viewers_handler(paths)
@@ -3766,6 +3871,10 @@ class BrowserWindow(QMainWindow):
             )
             if answer != QMessageBox.StandardButton.Yes:
                 return False
+        if defer:
+            if self._shutdown_prepared or not self._request_recycle_close_handler(viewers):
+                return False
+            return None
         if self._close_affected_viewers_handler is None:
             return False
         closed = self._close_affected_viewers_handler(viewers)
@@ -3947,7 +4056,7 @@ class BrowserWindow(QMainWindow):
         self.statusBar().setMaximumHeight(16777215)
         self._active_file_operation_id = request.request_id
         self.cancel_operation_button.setVisible(
-            self.file_operation_coordinator.queue is None
+            self.file_operation_coordinator.queue is None or self._pending_recycle is not None
         )
         self.cancel_operation_button.setEnabled(True)
         self._update_file_action_states()
@@ -3971,6 +4080,9 @@ class BrowserWindow(QMainWindow):
         ), None)
 
     def _deny_file_mutation_access(self, path: str | Path, *, folder: bool) -> bool:
+        if self._recycle_paths.contains(path):
+            self._show_temporary_status(self._recycle_paths.message())
+            return True
         request = self._file_mutation_for_path(path)
         if request is None:
             return False
@@ -4153,8 +4265,8 @@ class BrowserWindow(QMainWindow):
         ):
             return
         self._active_file_operation_id = None
-        self.cancel_operation_button.setEnabled(False)
-        self.cancel_operation_button.setVisible(False)
+        self.cancel_operation_button.setEnabled(self._pending_recycle is not None)
+        self.cancel_operation_button.setVisible(self._pending_recycle is not None)
         QTimer.singleShot(
             3200 if self.file_operation_coordinator.queue is not None else 0,
             self,
@@ -4814,7 +4926,7 @@ class BrowserWindow(QMainWindow):
         if self._shutdown_cleanup_complete:
             return True
         self._shutdown_prepared = True
-        self._recycle_selection.cancel()
+        self.discard_pending_recycle()
         self._pending_system_open = None
         if self._shutdown_cleanup_phase == 0:
             self.folder_tree_sync.cancel()
@@ -5669,6 +5781,12 @@ class BrowserWindow(QMainWindow):
                     update_preview_settings(self.settings)
                 )
                 self._schedule_thumbnail_requests()
+        elif "browser_folder_cover_priority" in changed:
+            self._generation = self.thumbnail_provider.set_folder_cover_priority(
+                changed["browser_folder_cover_priority"]
+            )
+            self.item_model.clear_thumbnails_for_preview_kind("folder_cover")
+            self._schedule_thumbnail_requests(0)
         if (
             {
                 "archive_backend_preference",
@@ -6344,9 +6462,11 @@ class BrowserWindow(QMainWindow):
         self._request_selected_book_preparation()
 
     def _request_selected_book_preparation(self) -> None:
+        # Viewer close normally rearms speculation for the same archive.
         index = self.list_view.currentIndex()
         item = self.item_model.item_at(index)
         if (item is None or item.kind is not BrowserItemKind.ARCHIVE
+                or self._recycle_paths.contains(item.path)
                 or not item.openable_by_nivisviewer or item.online_only
                 or not self.list_view.selectionModel().isSelected(index)):
             item = None
@@ -6899,7 +7019,7 @@ class BrowserWindow(QMainWindow):
         self.file_detail_label.setText(secondary_text)
 
     def _compact_status_bar_if_idle(self) -> None:
-        if self._shutdown_prepared or self._active_file_operation_id is not None:
+        if self._shutdown_prepared or self._active_file_operation_id is not None or self._pending_recycle is not None:
             return
         panel = getattr(self, "file_operation_panel", None)
         if panel is not None and panel.awaiting_result_acknowledgement:
@@ -9163,6 +9283,9 @@ class BrowserWindow(QMainWindow):
             return
         if self._active_file_operation_id is not None:
             return
+        if self._pending_recycle is not None:
+            self.statusBar().showMessage(tr('Viewerや書庫の解放後にごみ箱への移動を続けます。'))
+            return
         if self._temporary_status_message is not None and not force:
             return
         if force:
@@ -9589,7 +9712,7 @@ class BrowserWindow(QMainWindow):
         )
         has_selection = selected_count > 0
         self.rename_action.setEnabled(selected_count == 1 and not busy)
-        self.recycle_action.setEnabled(has_selection and not busy)
+        self.recycle_action.setEnabled(has_selection and not busy and self._pending_recycle is None)
         self.copy_action.setEnabled(has_selection and not busy)
         self.cut_action.setEnabled(has_selection and not busy)
         self.copy_to_action.setEnabled(has_selection and not busy)

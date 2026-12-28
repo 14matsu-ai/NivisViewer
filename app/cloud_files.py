@@ -46,14 +46,16 @@ def local_image_candidate(path: str | Path) -> bool:
         return False
 
 
-def walk_local_files(folder: Path):
+def walk_local_files(folder: Path, *, exclude=None):
     """Never descend into a cloud-only directory or a symbolic link."""
     require_local(folder)
     with os.scandir(folder) as entries:
         for entry in entries:
+            if exclude is not None and exclude(entry.path):
+                continue
             if not local_image_candidate(entry.path) or entry.is_symlink():
                 continue
             if entry.is_dir(follow_symlinks=False):
-                yield from walk_local_files(Path(entry.path))
+                yield from walk_local_files(Path(entry.path), exclude=exclude)
             elif entry.is_file(follow_symlinks=False):
                 yield Path(entry.path)

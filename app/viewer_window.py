@@ -88,6 +88,7 @@ from .image_source import (
     create_image_source,
 )
 from .metadata_store import MetadataStore
+from .navigation_state import BookOpenFence
 from .page_model import DisplaySpread, PageModel
 from .pdf_backend import PageRenderSpec
 from .pdf_image_source import PdfImageSource
@@ -331,6 +332,9 @@ class ViewerWindow(QMainWindow):
             image_work_coordinator=self.image_work_coordinator,
         )
         self.model = self.book_session.model
+        self.book_session.recycle_paths = self.file_operation_coordinator.recycle_paths
+        self._deferred_recycle_epoch: int | None = None
+        self.book_session.recycle_paths.changed.connect(self._on_recycle_paths_changed)
         self.image_cache = self.book_session.image_cache
         self.presentation_state = ViewerPresentationState()
         # Compatibility only for older focused scheduler tests. Production
@@ -399,6 +403,7 @@ class ViewerWindow(QMainWindow):
         ) = None
         self._status_override_message: str | None = None
         self._status_override_token = 0
+        self._recovery_error_token: int | None = None
         self._path_probe_generation = 0
         self._pending_path_probe: tuple[int, int, str, str] | None = None
         self._awaiting_first_frame = False
@@ -878,6 +883,40 @@ class ViewerWindow(QMainWindow):
         if not self.file_operation_coordinator.execute(request):
             self._pending_viewer_delete = None
             self.statusBar().showMessage(tr('ごみ箱へ移動できません'), 5000)
+
+    def _on_recycle_paths_changed(self, changed: frozenset[str]) -> None:
+        if self._shutdown_prepared:
+            return
+        opening = self.book_session.note_recycle_change(changed)
+        source = self.book_session.source
+        if not isinstance(source, FolderImageSource) or not source.recycle_roots.intersection(changed):
+            return
+        # The pending open rechecks its own listing. The installed book may
+        # still need the change if the replacement fails.
+        self._deferred_recycle_epoch = self.book_session.generation
+        if not opening:
+            self._restore_recycle_pages()
+
+    def _restore_recycle_pages(self, *, preserve_error: bool = False) -> None:
+        if self._shutdown_prepared or self._deferred_recycle_epoch != self.book_session.generation:
+            return
+        # Consume once, even if the folder itself has become inaccessible.
+        self._deferred_recycle_epoch = None
+        source = self.book_session.source
+        if (not isinstance(source, FolderImageSource)
+                or source.recycle_roots.issubset(self.book_session.recycle_paths.snapshot)):
+            return
+        # Restore from the original order on a new book epoch. An index can
+        # refer to a different page once a removed sibling becomes available.
+        started = self.open_path(
+            self._opened_path,
+            folder_snapshot=source.recycle_order_snapshot,
+            browser_snapshot=self._browser_navigation_snapshot,
+            focus_image=self.model.image_id_at(self.model.focused_index),
+            recheck=source.recycle_roots,
+        )
+        if started and preserve_error:
+            self._recovery_error_token = self._status_override_token
 
     def _on_viewer_delete_completed(self, result: object) -> None:
         pending = self._pending_viewer_delete
@@ -2424,9 +2463,16 @@ class ViewerWindow(QMainWindow):
         preserve_current_page: bool = False,
         slideshow_transition: bool = False,
         prepared_book=None,
+        focus_image: str | None = None,
+        recheck: frozenset[str] = frozenset(),
     ) -> bool:
         if self._shutdown_prepared:
             return False
+        holds = self.file_operation_coordinator.recycle_paths
+        if holds.contains(path):
+            self._set_status_override(holds.message(), 3000)
+            return False
+        self._recovery_error_token = None
         self._recycle_selection.cancel()
         if slideshow_transition and self._slideshow_waiting_for_next:
             self._slideshow_opening_next = True
@@ -2478,6 +2524,8 @@ class ViewerWindow(QMainWindow):
             trace_id=self._active_open_trace_id,
             folder_snapshot=folder_snapshot,
             prepared_book=prepared_book,
+            focus_image=focus_image,
+            recheck=recheck,
         )
         if suffix in ARCHIVE_EXTENSIONS | PDF_EXTENSIONS:
             self._set_status_override(
@@ -2494,7 +2542,11 @@ class ViewerWindow(QMainWindow):
         *,
         modal_on_empty: bool,
     ) -> bool:
-        self._clear_status_override()
+        # An automatic listing refresh must not hide the failed switch's
+        # message. Its original timeout still applies.
+        if self._recovery_error_token != self._status_override_token:
+            self._clear_status_override()
+        self._recovery_error_token = None
         self._pending_book_open_projection = None
         if self.model.total_pages == 0:
             self._pending_browser_navigation = None
@@ -2525,6 +2577,17 @@ class ViewerWindow(QMainWindow):
                 self._browser_navigation_path,
                 self._browser_navigation_snapshot,
             ) = pending_browser_navigation
+            # Adjacent-book navigation can build a new folder listing from
+            # this separate Browser snapshot. Do not resurrect removed pages.
+            source = self.book_session.source
+            navigation = self._browser_navigation_snapshot
+            if (navigation is not None and isinstance(source, FolderImageSource)
+                    and source.missing_recycle_pages):
+                self._browser_navigation_snapshot = replace(
+                    navigation,
+                    entries=tuple(entry for entry in navigation.entries
+                                  if entry.absolute_path not in source.missing_recycle_pages),
+                )
         else:
             self._browser_navigation_path = lexical_absolute(opened.requested_path)
             self._browser_navigation_snapshot = None
@@ -2636,6 +2699,7 @@ class ViewerWindow(QMainWindow):
     def _on_async_book_opened(self, opened: BookOpened) -> None:
         if self._shutdown_prepared:
             return
+        self._deferred_recycle_epoch = None
         succeeded = self._finish_opened_book(opened, modal_on_empty=False)
         if self._slideshow_opening_next:
             self._slideshow_opening_next = False
@@ -2647,6 +2711,15 @@ class ViewerWindow(QMainWindow):
             self._sync_actions()
 
     def _on_async_book_open_failed(self, failed: AsyncBookOpenFailed) -> None:
+        if self._deferred_recycle_epoch == self.book_session.generation:
+            # Let failure observers finish first. A newer open takes priority.
+            fence = BookOpenFence.capture(self.book_session)
+            if fence.open_generation == failed.generation:
+                def restore_if_current():
+                    if fence.matches(self.book_session):
+                        self._restore_recycle_pages(preserve_error=not failed.cancelled)
+
+                QTimer.singleShot(0, self, restore_if_current)
         resume_slideshow = self._slideshow_opening_next
         self._slideshow_opening_next = False
         self._pending_browser_navigation = None
@@ -3262,10 +3335,11 @@ class ViewerWindow(QMainWindow):
     ) -> None:
         if self._opened_path:
             self._reload_page_index = self.model.focused_index
+            order = getattr(self.book_session.source, "recycle_order_snapshot", None)
             self.open_path(
                 self._opened_path,
                 folder_snapshot=(
-                    self.book_session.folder_listing_snapshot
+                    order or self.book_session.folder_listing_snapshot
                     if preserve_order_snapshot
                     else None
                 ),

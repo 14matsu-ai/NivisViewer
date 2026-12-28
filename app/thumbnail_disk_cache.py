@@ -532,9 +532,10 @@ class ThumbnailDiskCache:
             epoch = self._write_epoch
             rows = self._connection.execute(
                 "SELECT cache_key,file_name FROM entries WHERE source_path = ? AND item_kind = ? "
-                "AND source_size = ? AND source_mtime_ns = ? ORDER BY last_used DESC",
+                "AND source_size = ? AND source_mtime_ns = ? "
+                "AND (item_kind != ? OR entry_path = '') ORDER BY last_used DESC",
                 (os.path.normcase(os.path.abspath(item.path)), item.kind.value,
-                 item.file_size or 0, item.modified_time_ns or 0),
+                 item.file_size or 0, item.modified_time_ns or 0, BrowserItemKind.FOLDER.value),
             ).fetchall()
         for key, filename in rows:
             with self._lock:
@@ -617,10 +618,13 @@ class ThumbnailDiskCache:
         format_version = self.format_version if spec is None else self._format_version_for_policy(spec.encoding_policy)
         placeholders = ','.join('?' for _ in families)
         policy_clause = f'family_token IN ({placeholders})' if spec is not None else 'thumbnail_size=?'
-        entry_clause = '' if entry_path is None else ' AND entry_path = ?'
+        # A folder can have an ordinary image cover ('') or a video rendered
+        # with the currently enabled frame policy. Read both in one lookup.
+        entries = entry_path if isinstance(entry_path, tuple) else (entry_path,)
+        entry_clause = '' if entry_path is None else ' AND entry_path IN (' + ','.join('?' for _ in entries) + ')'
         parameters = [normalized, item.kind.value, *families, format_version]
         if entry_path is not None:
-            parameters.append(str(entry_path))
+            parameters.extend(map(str, entries))
         parameters.extend([families[0], token, spec.long_edge if spec is not None else 0])
         query = f"""
             SELECT cache_key,file_name,source_size,source_mtime_ns,source_ctime_ns,

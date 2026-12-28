@@ -1,15 +1,57 @@
 """Close ordering and retry contracts across the Viewer shutdown owner."""
 
 from app.config_manager import ConfigManager
+from app.image_source import ZipImageSource
 from app.viewer_shutdown import ViewerShutdownPhase
 from app.viewer_window import ViewerWindow
+from app.zip_raster_book_runtime import ZipRasterBookRuntime, _CachedSource, _SourceKey
+from PySide6.QtGui import QImage
 from tests.test_application_controller import wait_until
+from tests.test_zip_raster_book_runtime import _write_zip
 
 
 def make_window(tmp_path):
     config = ConfigManager(tmp_path / 'config.json')
     config.load()
     return ViewerWindow(config_manager=config)
+
+
+def test_close_shares_one_cache_slice_across_retired_books(tmp_path, qapp, monkeypatch):
+    window = make_window(tmp_path)
+    session = window.book_session
+    source = ZipImageSource(_write_zip(tmp_path))
+    owners = [ZipRasterBookRuntime(source, epoch) for epoch in (1, 2, 3)]
+    slices = []
+    original = session.drain_closing_raster_artifacts
+
+    def counts():
+        return [runtime.decoded_source_count for runtime in owners]
+
+    def observe():
+        before = counts()
+        done = original()
+        slices.append([a - b for a, b in zip(before, counts())])
+        return done
+
+    try:
+        for epoch, runtime in enumerate(owners, 1):
+            for index in range(131):
+                key = _SourceKey(epoch, id(source), str(index), (1., 1., 1.), (32, 32), True)
+                image = QImage(32, 32, QImage.Format.Format_ARGB32)
+                runtime._source_store.put(_CachedSource(key, index, image, (32, 32), False))
+            runtime.retire()
+            session._retired_viewer_runtimes[id(runtime)] = runtime
+        assert counts() == [131] * 3
+        monkeypatch.setattr(session, 'drain_closing_raster_artifacts', observe)
+        window.close()
+        assert wait_until(qapp, lambda: window._shutdown_cleanup_complete, timeout=5)
+        assert sum(map(sum, slices)) == 393
+        assert all(sum(delta) <= 8 and sum(bool(n) for n in delta) <= 1 for delta in slices)
+        assert len(slices) < 100
+    finally:
+        window.prepare_shutdown()
+        window.close()
+        source.close()
 
 
 def test_close_hides_before_worker_drain_and_uses_nonblocking_retries(tmp_path, qapp, monkeypatch):

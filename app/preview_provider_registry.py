@@ -78,6 +78,11 @@ class PreviewProviderRegistry:
         # deferred until generate() is running on the Browser worker lane.
         self.ffmpeg_backend = None
 
+    @property
+    def video_enabled(self) -> bool:
+        return (bool(self._settings.get("video_thumbnail_enabled", True))
+                and str(self._settings.get("video_thumbnail_backend", "auto")).casefold() != "disabled")
+
     def capability_for(self, item: BrowserItem) -> BrowserPreviewCapability:
         extension = (item.extension or item.path.suffix).casefold()
         if item.kind is BrowserItemKind.FOLDER:
@@ -100,13 +105,7 @@ class PreviewProviderRegistry:
                 self._settings.get("text_preview_enabled", True)
             ) or self.shell_service is not None
         elif kind is BrowserPreviewKind.VIDEO:
-            can_generate = (
-                bool(self._settings.get("video_thumbnail_enabled", True))
-                and str(
-                    self._settings.get("video_thumbnail_backend", "auto")
-                )
-                != "disabled"
-            )
+            can_generate = self.video_enabled
         return BrowserPreviewCapability(
             can_open=bool(item.openable_by_nivisviewer),
             can_generate_preview=can_generate,
@@ -188,25 +187,19 @@ class PreviewProviderRegistry:
                 else "__preview_disabled__"
             )
         if capability.preview_kind is BrowserPreviewKind.VIDEO:
-            backend = str(
-                self._settings.get("video_thumbnail_backend", "auto")
-            ).casefold()
-            if (
-                bool(self._settings.get("video_thumbnail_enabled", True))
-                and backend in {"auto", "ffmpeg"}
-            ):
-                return VideoThumbnailPolicy.cache_variant(
-                    str(
-                        self._settings.get(
-                            "video_thumbnail_frame_mode",
-                            "smart",
-                        )
-                    )
-                )
-            return "__preview_disabled__"
+            return self.video_cache_variant()
         if capability.preview_kind is BrowserPreviewKind.WINDOWS_SHELL:
             return "__shell_memory_only__"
         return None
+
+    def video_cache_variant(self) -> str:
+        backend = str(self._settings.get("video_thumbnail_backend", "auto")).casefold()
+        mode = str(self._settings.get("video_thumbnail_frame_mode", "smart")).casefold()
+        if (self._settings.get("video_thumbnail_enabled", True)
+                and backend in {"auto", "ffmpeg"}
+                and mode != VideoThumbnailFrameMode.WINDOWS_SHELL.value):
+            return VideoThumbnailPolicy.cache_variant(mode)
+        return "__preview_disabled__"
 
     def shutdown(self) -> None:
         self.shell_service.shutdown()

@@ -161,6 +161,34 @@ def test_large_animation_streams_a_bounded_window(qapp, monkeypatch):
         animation.close()
 
 
+@pytest.mark.parametrize("fmt", ["WEBP", "GIF", "PNG"])
+def test_overdue_streaming_frames_keep_their_index_across_loops(qapp, monkeypatch, fmt):
+    monkeypatch.setattr(animated, "FRAMES_PER_DECODE_TASK", 1)
+    monkeypatch.setattr(animated, "STREAMING_LOOKAHEAD_FRAMES", 0)
+    monkeypatch.setattr(animated_display, "_DISPLAY_FRAME_CACHE_COUNT", 1)
+    data = _encode(fmt, (40, 40, 40), **({"lossless": True} if fmt == "WEBP" else {}))
+    animation = AnimatedImage(data, (0.04,) * 3, (40, 30), retained_frame_limit_bytes=1)
+    animation.start(0)
+    slot = animated_display.AnimatedDisplaySlot()
+    key = ViewerRenderKey("anim", 0, 40, 30, "standard", 0, 1000)
+    now = 0.001
+    try:
+        for index in (0, 1, 2) * 3:
+            assert animation.current_index(now) == index
+            assert not slot.frame_for_paint(animation, key, now)[1]
+            # No paint until more than two frame intervals have elapsed.
+            now += 0.085
+            _wait_until(qapp, lambda: slot.frame_for_paint(animation, key, now)[1])
+            frame, exact = slot.frame_for_paint(animation, key, now)
+            assert exact and list(slot._frames) == [index]
+            assert _dominant(frame) == COLORS[index]
+            assert animation.decoded_frame_count <= 2
+            now = animation.next_change(now) + 0.001
+    finally:
+        slot.clear()
+        animation.close()
+
+
 def test_folder_runtime_attaches_animation_to_published_frame(tmp_path: Path, qapp):
     folder = tmp_path / "book"
     folder.mkdir()

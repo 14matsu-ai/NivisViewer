@@ -295,6 +295,7 @@ class ApplicationController(QObject):
             file_operation_coordinator=self.file_operation_coordinator,
             affected_viewers_handler=self.viewers_using_paths,
             close_affected_viewers_handler=self.close_viewers,
+            request_recycle_close_handler=lambda viewers: self.close_viewers(viewers, defer=True),
             release_prepared_book_handler=self.book_preparation.release_file_handles,
             archive_backend_registry=self.archive_backend_registry,
             pdfium_service=self.pdfium_service,
@@ -457,9 +458,12 @@ class ApplicationController(QObject):
         open_in_new_window: bool | None = None,
         folder_snapshot: FolderListingSnapshot | None = None,
         browser_snapshot: AdjacentBookBrowserSnapshot | None = None,
-    ) -> ViewerWindow:
+    ) -> ViewerWindow | None:
         if self._shutdown:
             raise RuntimeError("application is shutting down")
+        if self.file_operation_coordinator.recycle_paths.contains(path):
+            self._show_browser_status(self.file_operation_coordinator.recycle_paths.message())
+            return None
         self._invalidate_viewer_search_return_context()
         if not self._applying_startup_restore:
             self.startup_restore.cancel()
@@ -501,12 +505,14 @@ class ApplicationController(QObject):
                 if (
                     isinstance(source, FolderImageSource)
                     and self._path_is_within(target_key, source_key)
+                    and target_key not in source.recycle_roots
                 ):
                     affected.append(window)
                     break
         return tuple(affected)
 
-    def close_viewers(self, viewers: tuple[ViewerWindow, ...]) -> bool:
+    def close_viewers(self, viewers: tuple[ViewerWindow, ...], *, defer: bool = False) -> bool:
+        """In deferred mode report acceptance only. Browser waits for release and PDF flush."""
         self._exit_evaluation_suspended += 1
         try:
             for window in tuple(viewers):
@@ -518,12 +524,14 @@ class ApplicationController(QObject):
                     window.close()
                     if not window._close_pending and not window._shutdown_cleanup_complete:
                         return False
+                    if defer:
+                        continue
                     # An earlier accepted close already drains asynchronously.
                     # Do not block a Browser rating click on that native work.
                     if window.prepare_shutdown(wait_msecs=0 if already_closing else 2000) is False:
                         return False
                     window.close()
-            return self.pdfium_service.flush(wait_seconds=2.0)
+            return defer or self.pdfium_service.flush(wait_seconds=2.0)
         finally:
             self._exit_evaluation_suspended -= 1
             if self._exit_evaluation_suspended == 0:
@@ -824,6 +832,7 @@ class ApplicationController(QObject):
                 window.setEnabled(False)
             browser = self.get_browser_window()
             if browser is not None:
+                browser.discard_pending_recycle()
                 browser.setEnabled(False)
             snapshot = ApplicationShutdownSnapshot(
                 running_file_operations=int(
@@ -1017,6 +1026,9 @@ class ApplicationController(QObject):
     ) -> bool:
         if getattr(window, '_shutdown_prepared', False):
             return False
+        if self.file_operation_coordinator.recycle_paths.contains(path):
+            window._set_status_override(self.file_operation_coordinator.recycle_paths.message(), 3000)
+            return False
         self._cancel_adjacent_search(window, clear_status=True)
         self._active_viewer = window
         browser = self.get_browser_window()
@@ -1050,7 +1062,11 @@ class ApplicationController(QObject):
         path: str,
         open_in_new_window: bool | None,
         source_window: object,
-    ) -> ViewerWindow:
+    ) -> ViewerWindow | None:
+        if self.file_operation_coordinator.recycle_paths.contains(path):
+            if isinstance(source_window, ViewerWindow):
+                source_window._set_status_override(self.file_operation_coordinator.recycle_paths.message(), 3000)
+            return None
         self._invalidate_viewer_search_return_context()
         if open_in_new_window is True:
             return self.open_path(path, open_in_new_window=True)
@@ -1065,7 +1081,7 @@ class ApplicationController(QObject):
         open_in_new_window: bool,
         folder_snapshot: FolderListingSnapshot | None = None,
         browser_snapshot: AdjacentBookBrowserSnapshot | None = None,
-    ) -> ViewerWindow:
+    ) -> ViewerWindow | None:
         try:
             accepts_snapshot = (
                 "folder_snapshot"
@@ -1091,7 +1107,8 @@ class ApplicationController(QObject):
             if accepts_browser_snapshot:
                 kwargs["browser_snapshot"] = browser_snapshot
             viewer = self.open_path(path, **kwargs)
-        self._capture_viewer_search_return_context(viewer)
+        if viewer is not None:
+            self._capture_viewer_search_return_context(viewer)
         return viewer
 
     def _capture_viewer_search_return_context(
@@ -1735,7 +1752,8 @@ class ApplicationController(QObject):
         self._applying_startup_restore = True
         try:
             self.select_path_in_browser(path)
-            self.open_path(path)
+            if self.open_path(path) is None:
+                return False
         except (OSError, RuntimeError, ValueError):
             return False
         finally:

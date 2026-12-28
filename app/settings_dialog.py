@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .browser_thumbnail_grid import THUMBNAIL_ARRANGEMENT_LABELS
+from .folder_cover import FOLDER_COVER_PRIORITIES
 
 from .browser_workflow_settings import BrowserWorkflowSettings, gesture_help_row
 from .browser_workflow_policy import WORKFLOW_DEFAULTS
@@ -421,6 +422,7 @@ TAB_SETTING_KEYS: dict[str, tuple[str, ...]] = {
         "thumbnail_size", "thumbnail_frame_ratio", "thumbnail_crop_mode",
         "browser_thumbnail_display_mode", "browser_folder_fallback_background", "browser_file_fallback_background",
         "browser_display_density", "browser_thumbnail_arrangement",
+        "browser_folder_cover_priority",
         "browser_item_spacing_x", "browser_item_spacing_y", "browser_cell_padding",
         "browser_sort_key", "browser_sort_order", "browser_random_seed", "browser_folders_first",
         "browser_sidebar_open_focus_first", "browser_shift_arrows_switch_focus",
@@ -1431,6 +1433,7 @@ class SettingsDialog(QDialog):
         self.thumbnail_cache_max_edge_spin.setValue(int(defaults["thumbnail_cache_max_edge"]))
         self._select_data(self.browser_display_density_combo, defaults["browser_display_density"])
         self._select_data(self.browser_thumbnail_arrangement_combo, defaults["browser_thumbnail_arrangement"])
+        self._select_data(self.browser_folder_cover_priority_combo, defaults["browser_folder_cover_priority"])
         self._select_data(self.browser_filename_display_combo, defaults["browser_filename_display"])
         self.browser_filename_gap_spin.setValue(int(defaults["browser_filename_gap"]))
         self.browser_filename_padding_y_spin.setValue(int(defaults["browser_filename_padding_y"]))
@@ -2778,6 +2781,13 @@ class SettingsDialog(QDialog):
         for mode, label in THUMBNAIL_ARRANGEMENT_LABELS.items():
             self.browser_thumbnail_arrangement_combo.addItem(tr(label), mode)
         list_form.addRow(tr('サムネイルの並べ方:'), self.browser_thumbnail_arrangement_combo)
+        self.browser_folder_cover_priority_combo = QComboBox(list_group)
+        for mode, label in FOLDER_COVER_PRIORITIES.items():
+            self.browser_folder_cover_priority_combo.addItem(tr(label), mode)
+        self.browser_folder_cover_priority_combo.setToolTip(
+            tr('指定した表紙がある場合は常に優先します。同等に扱う場合はファイル名の自然順で選びます。')
+        )
+        list_form.addRow(tr('フォルダの表紙の自動選択:'), self.browser_folder_cover_priority_combo)
 
         self.browser_sort_key_combo = QComboBox(list_group)
         for label, key, order in BROWSER_SORT_CHOICES:
@@ -3935,6 +3945,8 @@ class SettingsDialog(QDialog):
             self.browser_thumbnail_arrangement_combo,
             self.config.get("browser_thumbnail_arrangement"),
         )
+        self._select_data(self.browser_folder_cover_priority_combo,
+                          self.config.get("browser_folder_cover_priority", "image_first"))
         self.browser_show_type_badge_checkbox.setChecked(
             bool(self.config.get("browser_show_type_badge", True))
         )
@@ -4760,6 +4772,7 @@ class SettingsDialog(QDialog):
                 self.browser_display_density_combo.currentData()
             ),
             "browser_thumbnail_arrangement": self.browser_thumbnail_arrangement_combo.currentData(),
+            "browser_folder_cover_priority": self.browser_folder_cover_priority_combo.currentData(),
             "browser_sort_key": BROWSER_SORT_CHOICES[self.browser_sort_key_combo.currentIndex()][1],
             "browser_sort_order": (
                 self._browser_random_sort_order

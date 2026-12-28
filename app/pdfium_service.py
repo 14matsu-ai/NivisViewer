@@ -290,21 +290,27 @@ class PdfiumService:
         if wait:
             self._wait(future, None)
 
-    def flush(self, *, wait_seconds: float = 2.0) -> bool:
-        """Wait until requests queued before this barrier have completed."""
+    def flush_async(self) -> Future:
+        """Report document-close errors at the barrier without blocking the GUI."""
+        def check_closes() -> bool:
+            with self._lock:
+                return not self._document_close_errors
+
         key = ("flush", self._next_sequence())
-        future = self._submit(
+        return self._submit(
             key,
             int(PdfRenderPriority.DOCUMENT_CLOSE),
-            lambda: None,
+            check_closes,
             deduplicate=False,
         )
+
+    def flush(self, *, wait_seconds: float = 2.0) -> bool:
+        """Wait until requests queued before this barrier have completed."""
+        future = self.flush_async()
         try:
-            future.result(timeout=max(0.0, float(wait_seconds)))
+            return future.result(timeout=max(0.0, float(wait_seconds)))
         except Exception:
             return False
-        with self._lock:
-            return not self._document_close_errors
 
     def shutdown(self, *, wait_seconds: float = 0.5) -> bool:
         cancelled: list[_PendingJob] = []

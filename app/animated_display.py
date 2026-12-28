@@ -55,12 +55,14 @@ class AnimatedDisplaySlot:
         self._key: ViewerRenderKey | None = None
         self._frames: OrderedDict[int, QImage | None] = OrderedDict()
         self._pending: tuple[_FrameRequest, Future] | None = None
+        self._decode_wait: tuple[float, float] | None = None
 
     def clear(self) -> None:
         if self._pending is not None:
             self._pending[1].cancel()
             self._pending = None
         self._animation = None
+        self._decode_wait = None
         self._key = None
         self._frames.clear()
 
@@ -91,6 +93,14 @@ class AnimatedDisplaySlot:
             self.clear()
             self._animation, self._key = animation, key
         self._take_completed_frame()
+        # Preserve normal frame timing unless a streaming decode misses its
+        # entire display interval. In that case pause the timeline rather
+        # than continually chasing a later frame (including across loops).
+        if self._decode_wait is not None:
+            requested, deadline = self._decode_wait
+            if now >= deadline:
+                animation.resume_after_decode(requested, now)
+                self._decode_wait = None
         index = animation.current_index(now)
         if index in self._frames:
             cached = self._frames[index]
@@ -102,8 +112,11 @@ class AnimatedDisplaySlot:
             return fallback, True
         source, exact = animation.frame_for_paint(index)
         if not exact:
+            if not animation.retain_all_frames and self._decode_wait is None:
+                self._decode_wait = now, animation.next_change(now)
             return fallback, False
-        if source is None or source.isNull():
+        self._decode_wait = None
+        if source is None or source.isNull() or animation.frame_failed(index):
             return fallback, True
         if self._pending is None:
             request = _FrameRequest(index, source, key)

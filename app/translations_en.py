@@ -8,6 +8,8 @@ ENGLISH: dict[str, str] = {
     '同名の項目が既に存在するため変更できません: {p0}': 'Cannot change the name because an item already exists: {p0}',
     'ファイルが使用中のため変更できません。Viewerや他のアプリで閉じてから再試行してください。': 'The file is in use. Close it in the Viewer or other apps and try again.',
     '画像や書庫の読み込み終了を待機中です。少し待ってから再試行してください。': 'Waiting for image or archive reads to finish. Please wait a moment and try again.',
+    'ごみ箱への移動待ちのため開けません。操作をキャンセルすると開けます。': 'This item is waiting to move to the Recycle Bin. Cancel the operation to open it.',
+    'Viewerや書庫の解放後にごみ箱への移動を続けます。': 'Moving to the Recycle Bin will resume when the Viewer and archive resources are released.',
     'Viewerや書庫の解放を待機中です。少し待ってから再試行してください。': 'Waiting for Viewer or archive resources to be released. Please wait a moment and try again.',
     "オンラインのみの項目です。Dropboxなどの同期アプリでダウンロードしてから、一覧を更新してください。": "This item is online-only. Download it using Dropbox or your sync app, then refresh the list.",
     "GIMP（XCF画像）": "GIMP (XCF images)",
@@ -1216,6 +1218,12 @@ ENGLISH.update({
 ENGLISH.update({'AI・SVG画像': 'AI / SVG images', 'AI画像の読み込みを有効にする（再起動後に反映）': 'Enable AI image loading (restart required)', 'SVG画像の読み込みを有効にする（再起動後に反映）': 'Enable SVG image loading (restart required)', 'PDF互換で保存されたAIの先頭ページだけを表示します。非互換AIはIllustratorで「PDF互換ファイルを作成」を有効にして再保存してください。編集データや全アートボードを再現する機能ではありません。': 'Displays only the first page of PDF-compatible AI files. For other AI files, save again in Illustrator with Create PDF Compatible File enabled. Editing data and all artboards are not reproduced.', '外部参照を含まない静止画SVGを表示します。外部ファイル参照・アニメーション・一部の効果は非対応です。フォントや描画結果が元のアプリと異なる場合があります。': 'Displays static SVG files without external references. External files, animation and some effects are unsupported. Fonts and rendering may differ from the original application.'})
 ENGLISH_ADDITIONS = {
     'ZipPlaの表紙補助ファイルを利用する': 'Use ZipPla cover files',
+    'フォルダの表紙の自動選択:': 'Automatic folder cover selection:',
+    '画像優先': 'Prefer images',
+    '画像と動画を同等に扱う': 'Treat images and videos equally',
+    '動画優先': 'Prefer videos',
+    '動画を使わない': 'Never use videos',
+    '指定した表紙がある場合は常に優先します。同等に扱う場合はファイル名の自然順で選びます。': 'A manually selected cover always takes priority. Equal priority uses natural filename order.',
     'ON: ZipPlaの表紙補助ファイルを一覧から隠し、NivisViewerの表紙がない場合に使用します。OFF: ZipPlaの補助ファイルを通常の隠し画像として表示します。': 'On: hide ZipPla cover files and use them when there is no NivisViewer cover. Off: show them as ordinary hidden images.',
     '選択文字でフィルタリング': 'Filter by selected text',
     'ファイルのフルパスをコピー': 'Copy full file path',

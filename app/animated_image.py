@@ -247,6 +247,15 @@ class AnimatedImage:
     def stop(self) -> None:
         self._started_at = None
 
+    def resume_after_decode(self, requested: float, now: float) -> None:
+        """Keep an overdue streaming request on its own frame until decoded."""
+        if self._started_at is not None and self._started_at <= requested:
+            self._started_at += now - requested
+
+    def frame_failed(self, index: int) -> bool:
+        with self._lock:
+            return index in self._failed_frames
+
     def _elapsed_in_period(self, now: float) -> float:
         if self._started_at is None or self.period <= 0:
             return 0.0
@@ -381,11 +390,12 @@ class AnimatedImage:
                         self._decoder_index = frame_index
                         if qimage is not None:
                             self._frames[frame_index] = qimage
-                        elif self._last_frame is not None:
-                            self._frames[frame_index] = self._last_frame[1]
                         if not self.retain_all_frames:
-                            low = self._wanted - 1
-                            high = self._wanted + STREAMING_LOOKAHEAD_FRAMES
+                            # Never evict a just-completed frame merely because
+                            # the playback clock is ahead of the decoder.
+                            anchor = min(frame_index, self._wanted)
+                            low = anchor - 1
+                            high = anchor + STREAMING_LOOKAHEAD_FRAMES
                             for old in [i for i in self._frames if not low <= i <= high]:
                                 self._frames.pop(old, None)
                 return

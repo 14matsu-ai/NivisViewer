@@ -26,6 +26,7 @@ from .image_source import (
 )
 from .folder_raster_book_runtime import FolderRasterBookRuntime
 from .page_model import PageModel
+from .recycle_selection import RecyclePathHolds
 from .performance_trace import performance_trace
 from .freeze_diagnostics import trace_gui_phase
 from .raster_book_runtime import RasterBookRuntime
@@ -88,6 +89,9 @@ class _BookOpenWorker(QRunnable):
         sort_descending: bool,
         trace_id: int = 0,
         folder_snapshot: FolderListingSnapshot | None = None,
+        recycle_roots: frozenset[str] = frozenset(),
+        recheck: frozenset[str] = frozenset(),
+        focus_image: str | None = None,
     ) -> None:
         super().__init__()
         self.factory = factory
@@ -98,6 +102,9 @@ class _BookOpenWorker(QRunnable):
         self.sort_descending = sort_descending
         self.trace_id = int(trace_id)
         self.folder_snapshot = folder_snapshot
+        self.recycle_roots = recycle_roots
+        self.recheck = recheck
+        self.focus_image = focus_image
         self.signals = _BookOpenSignals()
 
     @Slot()
@@ -121,7 +128,12 @@ class _BookOpenWorker(QRunnable):
                 self.trace_id,
                 "image_source.prepare.completed",
             )
-            images = tuple(source.list_images())
+            if isinstance(source, FolderImageSource):
+                images = source.prepare_recycle_listing(self.recycle_roots, self.recheck)
+                if self.focus_image and source.index_for_path(self.focus_image) >= 0:
+                    selected = self.focus_image
+            else:
+                images = tuple(source.list_images())
             performance_trace.mark(
                 self.trace_id,
                 "page_list.completed",
@@ -262,6 +274,8 @@ class BookSession(QObject):
         # remains on screen.
         self.generation = 0
         self._open_generation = 0
+        self.recycle_paths: RecyclePathHolds | None = None
+        self._open_recycle_changes: frozenset[str] = frozenset()
         self._prepared_opens: dict[int, _PreparedBook] = {}
         self._source_factory = source_factory
         self._retired_sources: dict[int, ImageSource] = {}
@@ -340,7 +354,12 @@ class BookSession(QObject):
                 folder_snapshot=folder_snapshot,
             )
             performance_trace.mark(trace_id, "image_source.prepare.completed")
-            image_ids = new_source.list_images()
+            if isinstance(new_source, FolderImageSource) and self.recycle_paths is not None:
+                image_ids = list(new_source.prepare_recycle_listing(
+                    self.recycle_paths.snapshot, frozenset(),
+                ))
+            else:
+                image_ids = new_source.list_images()
             performance_trace.mark(
                 trace_id,
                 "page_list.completed",
@@ -412,6 +431,13 @@ class BookSession(QObject):
         self.book_opened.emit(opened)
         return opened
 
+    def note_recycle_change(self, changed: frozenset[str]) -> bool:
+        """An in-flight folder listing must see even a hold released before delivery."""
+        if self._open_cancel is None:
+            return False
+        self._open_recycle_changes |= changed
+        return True
+
     def open_book_async(
         self,
         path: str | Path,
@@ -421,8 +447,11 @@ class BookSession(QObject):
         trace_id: int = 0,
         folder_snapshot: FolderListingSnapshot | None = None,
         prepared_book: _PreparedBook | None = None,
+        focus_image: str | None = None,
+        recheck: frozenset[str] = frozenset(),
     ) -> int:
         self.cancel_pending_open()
+        self._open_recycle_changes = frozenset()
         self._open_generation += 1
         self._shutdown = False
         generation = self._open_generation
@@ -453,6 +482,9 @@ class BookSession(QObject):
             sort_descending=sort_descending,
             trace_id=trace_id,
             folder_snapshot=folder_snapshot,
+            recycle_roots=self.recycle_paths.snapshot if self.recycle_paths is not None else frozenset(),
+            recheck=recheck,
+            focus_image=focus_image,
         )
         worker.signals.completed.connect(self._on_async_prepared)
         self._open_cancel = cancelled
@@ -570,13 +602,15 @@ class BookSession(QObject):
         return self.shutdown_complete
 
     def drain_closing_raster_artifacts(self) -> bool:
-        """One GUI artifact total per accepted close turn, including old books."""
+        """Share a single bounded disposal slice across current and old books."""
         owners = (self.viewer_runtime, *self._retired_viewer_runtimes.values())
         pending = [runtime for runtime in owners if runtime is not None and
                    (runtime.cached_unit_count or runtime.decoded_source_count)]
         if not pending:
             return True
-        done = pending[0].drain_retired_artifacts(max_items=1)
+        # Let the book-switch timer and idle callbacks yield to the close timer.
+        self._retired_cleanup_deferred = True
+        done = pending[0].drain_retired_artifacts()
         return done and len(pending) == 1
 
     def shutdown_snapshot(self) -> dict[str, object]:
@@ -645,7 +679,7 @@ class BookSession(QObject):
     @trace_gui_phase
     def _on_async_prepared(self, result: _PreparedBook) -> None:
         self._prepared_opens.pop(result.generation, None)
-        self._open_workers.pop(result.generation, None)
+        worker = self._open_workers.pop(result.generation, None)
         if not self._open_workers:
             _RETIRED_BOOK_OPEN_POOLS.discard(self._open_pool)
         if self._shutdown or result.generation != self._open_generation:
@@ -653,6 +687,8 @@ class BookSession(QObject):
             self._maybe_finalize_shutdown()
             return
         self._open_cancel = None
+        if self.recycle_paths is not None and self.recycle_paths.contains(result.requested_path):
+            result = replace(result, cancelled=True)
         if result.cancelled:
             self._discard_prepared_book(result)
             self.async_open_failed.emit(
@@ -677,6 +713,18 @@ class BookSession(QObject):
             )
             self.error_occurred.emit(str(error))
             self.async_open_failed.emit(failed)
+            return
+        if (worker is not None and isinstance(result.source, FolderImageSource)
+                and result.source.relevant_recycle_roots(self._open_recycle_changes)):
+            # A recycle changed during enumeration. Never publish old page
+            # indexes, even for a single frame, or begin speculative reads.
+            self._discard_prepared_book(result)
+            self.open_book_async(
+                result.requested_path, recursive_folder=worker.recursive_folder,
+                sort_descending=worker.sort_descending, folder_snapshot=worker.folder_snapshot,
+                trace_id=worker.trace_id, focus_image=worker.focus_image,
+                recheck=worker.recheck | self._open_recycle_changes,
+            )
             return
         if not result.image_ids:
             self._close_source(result.source)

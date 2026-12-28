@@ -3,9 +3,17 @@ from __future__ import annotations
 import os
 import sqlite3
 import time
+from threading import Event, current_thread
 
 from PIL import Image
+import pytest
 from PySide6.QtWidgets import QMenu
+from PySide6.QtGui import QImage
+from PySide6.QtTest import QTest
+from app.browser_thumbnail_scheduler import ThumbnailPriority
+from app.file_preview import PreviewResult, PreviewResultKind, PreviewSource
+from app.preview_provider_registry import PreviewProviderRegistry
+from app.recycle_selection import RecyclePathHolds
 
 from app.browser_model import BrowserItem, BrowserItemKind
 from app.browser_scanner import scan_entry_from_dir_entry
@@ -26,6 +34,287 @@ from app.thumbnail_render import ThumbnailRenderSpec
 
 def _image(path, color):
     Image.new('RGB', (24, 24), color).save(path)
+
+
+def test_cover_priority_settings_roundtrip(tmp_path, qapp):
+    key = 'browser_folder_cover_priority'
+    path = tmp_path / 'settings.json'
+    config = ConfigManager(path)
+    config.load()
+    assert config.get(key) == 'image_first'
+    dialog = SettingsDialog(config)
+    try:
+        combo = dialog.browser_folder_cover_priority_combo
+        assert combo.count() == 4
+        for mode in ('natural', 'video_first', 'images_only', 'image_first'):
+            combo.setCurrentIndex(combo.findData(mode))
+            assert dialog.apply_settings()[key] == mode
+            saved = ConfigManager(path)
+            saved.load()
+            assert saved.get(key) == mode
+        config.apply({key: 'unknown'})
+        assert config.get(key) == 'image_first'
+    finally:
+        dialog.reject()
+
+
+def test_visible_folder_cover_switch_ignores_old_results(tmp_path, qapp, monkeypatch):
+    folder = tmp_path / 'mixed'
+    folder.mkdir()
+    _image(folder / '10.png', 'red')
+    (folder / '2.mp4').write_bytes(b'fake')
+    item = BrowserItem(folder.name, folder, BrowserItemKind.FOLDER, None, preview_kind='folder_cover')
+    config = ConfigManager(tmp_path / 'config.json')
+    config.load()
+    cache = ThumbnailDiskCache(tmp_path / 'cache')
+    provider = BrowserThumbnailProvider(disk_cache=cache)
+    store = MetadataStore(tmp_path / 'profile' / 'metadata.sqlite3')
+    window = BrowserWindow(config_manager=config, metadata_store=store,
+                           thumbnail_provider=provider, restore_initial_location=False)
+    entered, release = Event(), Event()
+    calls = []
+    blue = QImage(160, 160, QImage.Format.Format_RGB32)
+    blue.fill(0xff0000ff)
+
+    def fake(*args, **kwargs):
+        calls.append(args[0].path)
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(5)
+        return PreviewResult.ready_image(blue, source=PreviewSource.FFMPEG, persist_to_disk=True)
+
+    def visible(channel):
+        image = window.item_model.index(0, 0).data(window.item_model.ThumbnailImageRole)
+        if image is None:
+            return False
+        color = image.pixelColor(image.width() // 2, image.height() // 2)
+        return getattr(color, channel)() > 200
+
+    def wait(predicate):
+        deadline = time.monotonic() + 4
+        while not predicate() and time.monotonic() < deadline:
+            QTest.qWait(10)
+        assert predicate()
+
+    def switch(mode):
+        config.apply({'browser_folder_cover_priority': mode})
+
+    monkeypatch.setattr(provider._preview_registry, 'generate', fake)
+    try:
+        window.item_model.set_items([item])
+        window.show()
+        wait(lambda: visible('red'))
+        assert provider.wait_for_done(3000)
+        switch('video_first')
+        wait(entered.is_set)
+        stale = window._generation
+        switch('images_only')
+        release.set()
+        wait(lambda: visible('red'))
+        assert provider.wait_for_done(3000)
+        provider.thumbnail_ready.emit(str(folder), stale, blue)
+        assert visible('red')
+        switch('natural')
+        wait(lambda: visible('blue'))
+        assert provider.wait_for_done(3000)
+        assert len(calls) == 2
+        switch('image_first')
+        wait(lambda: visible('red'))
+        switch('natural')
+        wait(lambda: visible('blue'))
+        assert len(calls) == 2  # Same policy can reuse its saved video.
+        config.apply({'video_thumbnail_enabled': False})
+        wait(lambda: visible('red'))
+    finally:
+        release.set()
+        window.close()
+        provider.close()
+        store.close()
+        qapp.processEvents()
+
+
+@pytest.mark.parametrize('mode,expected', [
+    ('image_first', ('image', 'image', 'image', 'video')),
+    ('natural', ('video', 'image', 'image', 'video')),
+    ('video_first', ('video', 'video', 'image', 'video')),
+    ('images_only', ('image', 'image', 'image', None)),
+])
+def test_automatic_folder_cover_order(tmp_path, monkeypatch, mode, expected):
+    provider = BrowserThumbnailProvider(disk_cache_enabled=False, preview_settings={
+        'browser_folder_cover_priority': mode,
+    })
+    frame = QImage(64, 64, QImage.Format.Format_RGB32)
+    frame.fill(0xff1133dd)
+    calls = []
+
+    def generate(item, *args, **kwargs):
+        calls.append(item.path.name)
+        if item.path.name == 'bad.mp4':
+            return PreviewResult.failed('unavailable')
+        return PreviewResult.ready_image(frame, source=PreviewSource.FFMPEG, persist_to_disk=True)
+
+    monkeypatch.setattr(provider._preview_registry, 'generate', generate)
+    try:
+        for i, (image, video) in enumerate((('10.png', '2.mp4'), ('2.png', '10.mp4'),
+                                            ('1.png', None), (None, '1.mp4'))):
+            folder = tmp_path / str(i)
+            folder.mkdir()
+            if image:
+                _image(folder / image, 'red')
+            if video:
+                (folder / video).write_bytes(b'video')
+            item = BrowserItem(folder.name, folder, BrowserItemKind.FOLDER, None)
+            result = provider._load_pipeline(item, 64)
+            name = {'image': image, 'video': video, None: None}[expected[i]]
+            assert result.cover_path == (folder / name if name else None)
+            assert result.page_count == int(image is not None)
+        if mode == 'images_only':
+            assert not calls
+        single = BrowserItem(video, folder / video, BrowserItemKind.OTHER, None)
+        assert provider._load_pipeline(single, 64).image is not None
+        calls.clear()
+        folder = tmp_path / '0'
+        cover = set_folder_cover(folder / '10.png')
+        item = BrowserItem(folder.name, folder, BrowserItemKind.FOLDER, None)
+        assert provider._load_pipeline(item, 64).cover_path == cover and not calls
+        clear_folder_cover(folder)
+        provider.update_preview_settings({'video_thumbnail_enabled': False})
+        assert provider._load_pipeline(item, 64).cover_path == folder / '10.png'
+        assert not calls
+        provider.update_preview_settings({'video_thumbnail_enabled': True})
+        (folder / '2.mp4').rename(folder / 'bad.mp4')
+        fallback = provider._load_pipeline(item, 64)
+        assert fallback.cover_path == folder / '10.png'
+        if mode == 'video_first':
+            assert calls == ['bad.mp4'] and not fallback.persist_to_disk
+    finally:
+        provider.close()
+
+
+def test_folder_video_cover_policy_and_disk_identity(tmp_path, monkeypatch):
+    folder = tmp_path / '動画'
+    folder.mkdir()
+    for name in ('10.mp4', '2.mp4', '1.mp4', '0.mp4'):
+        (folder / name).write_bytes(b'video')
+    child = folder / 'child'
+    child.mkdir()
+    _image(child / 'nested.png', 'red')
+    item = BrowserItem(folder.name, folder, BrowserItemKind.FOLDER, None)
+    spec = ThumbnailRenderSpec.from_settings(64, 'square_1_1', 'letterbox')
+    cache = ThumbnailDiskCache(tmp_path / 'cache')
+    provider = BrowserThumbnailProvider(disk_cache=cache)
+    calls = []
+    token = Event()
+    frame = QImage(64, 64, QImage.Format.Format_RGB32)
+    frame.fill(0xff3366cc)
+
+    def fake(video, size, *, priority, cancel_token):
+        calls.append(video.path.name)
+        assert priority == ThumbnailPriority.SELECTED and cancel_token is token
+        if video.path.name == '2.mp4':
+            return PreviewResult.failed('unsupported')
+        return PreviewResult.ready_image(frame, source=PreviewSource.FFMPEG, persist_to_disk=True)
+
+    def load():
+        return provider._load_pipeline(item, spec, token, ThumbnailPriority.SELECTED)
+
+    monkeypatch.setattr(provider._preview_registry, 'generate', fake)
+    monkeypatch.setattr('app.thumbnail_provider.local_image_candidate',
+                        lambda path: os.path.basename(path) != '0.mp4')
+    provider.recycle_paths = RecyclePathHolds()
+    provider.recycle_paths.snapshot = frozenset({provider._path_key(folder / '1.mp4')})
+    try:
+        temporary = load()
+        assert calls == ['2.mp4', '10.mp4'] and not temporary.persist_to_disk
+        provider.recycle_paths.snapshot = frozenset()
+        video = load()
+        assert video.cover_path == folder / '1.mp4' and video.page_count == 0
+        assert cache.put(item, spec, video.image, cover_path=video.cover_path,
+                         page_count=0, entry_path=video.entry_path,
+                         expected_source_identity=video.source_identity)
+        assert load().disk_cache_hit
+        provider.update_preview_settings({'video_thumbnail_enabled': False})
+        assert load().image is None
+        provider.update_preview_settings({'video_thumbnail_enabled': True,
+                                          'video_thumbnail_frame_mode': 'one_third'})
+        changed = load()
+        assert changed.image is not None and not changed.disk_cache_hit
+        provider.update_preview_settings({'video_thumbnail_frame_mode': 'smart'})
+        assert load().disk_cache_hit
+        video.cover_path.write_bytes(b'changed video')
+        assert not load().disk_cache_hit
+        calls.clear()
+        _image(folder / 'image.png', 'green')
+        mixed = load()
+        assert mixed.cover_path == folder / 'image.png' and mixed.page_count == 1
+        assert not calls
+    finally:
+        provider.close()
+
+
+def test_video_folder_cancellation_and_placeholder(tmp_path, monkeypatch):
+    (tmp_path / 'a.mp4').write_bytes(b'video')
+    (tmp_path / 'b.mp4').write_bytes(b'video')
+    provider = BrowserThumbnailProvider(disk_cache_enabled=False)
+    item = BrowserItem(tmp_path.name, tmp_path, BrowserItemKind.FOLDER, None)
+    token = Event()
+    frame = QImage(32, 32, QImage.Format.Format_RGB32)
+    calls = []
+
+    def fake(*args, **kwargs):
+        calls.append(args[0].path.name)
+        if len(calls) == 3:
+            token.set()
+        return PreviewResult(PreviewResultKind.PENDING, provisional_image=frame)
+
+    monkeypatch.setattr(provider._preview_registry, 'generate', fake)
+    try:
+        result = provider._load_pipeline(item, 32, token)
+        assert result.provisional_image is frame and not result.persist_to_disk
+        assert result.image is None and not result.cache_in_memory
+        assert provider._load_pipeline(item, 32, token).resolved_kind == PreviewResultKind.CANCELLED
+        assert calls == ['a.mp4', 'b.mp4', 'a.mp4']
+    finally:
+        provider.close()
+
+
+def test_folder_worker_saves_only_final_video_frame(tmp_path, qapp):
+    folder = tmp_path / 'clips'
+    folder.mkdir()
+    movie = folder / 'clip.mp4'
+    movie.write_bytes(b'fake')
+    item = BrowserItem(folder.name, folder, BrowserItemKind.FOLDER, None)
+    spec = ThumbnailRenderSpec.from_settings(64, 'square_1_1', 'letterbox')
+    owner = current_thread()
+    calls = []
+
+    class Shell:
+        def request_thumbnail(self, path, *args, **kwargs):
+            calls.append((path, current_thread()))
+            frame = QImage(64, 64, QImage.Format.Format_RGB32)
+            frame.fill(0xffff0000)
+            return PreviewResult.ready_image(frame, source=PreviewSource.WINDOWS_SHELL,
+                                             persist_to_disk=False)
+
+    class Video:
+        def generate(self, path, spec, cancel_token):
+            calls.append((path, current_thread()))
+            frame = QImage(64, 64, QImage.Format.Format_RGB32)
+            frame.fill(0xff00ff00)
+            return PreviewResult.ready_image(frame, source=PreviewSource.FFMPEG,
+                                             persist_to_disk=True)
+
+    registry = PreviewProviderRegistry(shell_service=Shell(), ffmpeg_backend=Video())
+    cache = ThumbnailDiskCache(tmp_path / 'cache')
+    provider = BrowserThumbnailProvider(disk_cache=cache, preview_registry=registry)
+    try:
+        assert provider.request(item, spec, priority=ThumbnailPriority.VISIBLE)
+        assert provider.wait_for_done(3000)
+        assert len(calls) == 2 and all(p == movie and t is not owner for p, t in calls)
+        saved = cache.get_suitable(item, spec, entry_path=registry.video_cache_variant())
+        assert saved.page_count == 0 and saved.image.pixelColor(0, 0).green() > 200
+    finally:
+        provider.close()
 
 
 def test_folder_local_cover_survives_external_move_and_falls_back(tmp_path):

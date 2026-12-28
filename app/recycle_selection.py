@@ -8,6 +8,71 @@ from threading import Event, Thread
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from .file_operation_identity import FileIdentity
+from .i18n import tr
+
+
+class RecyclePathHolds(QObject):
+    """GUI-owned reservations shared by open requests and thumbnail reads."""
+
+    changed = Signal(object)
+
+    def __init__(self):
+        super().__init__()
+        self._roots: dict[int, set[str]] = {}
+        self._waiting = {}
+        self.snapshot: frozenset[str] = frozenset()
+
+    def _publish(self):
+        previous = self.snapshot
+        self.snapshot = frozenset().union(*self._roots.values())
+        if self.snapshot != previous:
+            self.changed.emit(previous ^ self.snapshot)
+
+    @staticmethod
+    def _key(path):
+        return os.path.normcase(os.path.abspath(os.path.normpath(path))).casefold()
+
+    def hold(self, request, *, waiting=False) -> bool:
+        key = request.request_id
+        if key in self._roots:
+            # Only the original waiting request can claim its reservation.
+            if waiting or self._waiting.get(key) is not request:
+                return False
+            del self._waiting[key]
+            return True
+        self._roots[key] = {
+            self._key(path) for path, identity in request.planned_sources if identity is not None
+        }
+        if waiting:
+            self._waiting[key] = request
+        self._publish()
+        return True
+
+    def release(self, request_id: int):
+        self._waiting.pop(request_id, None)
+        if self._roots.pop(request_id, None):
+            self._publish()
+
+    def contains(self, path) -> bool:
+        return bool(self.snapshot) and self.matches(path, self.snapshot)
+
+    @classmethod
+    def matches(cls, path, roots: frozenset[str]) -> bool:
+        if not roots:
+            return False
+        key = cls._key(path)
+        while key:
+            if key in roots:
+                return True
+            parent = os.path.dirname(key)
+            if parent == key:
+                break
+            key = parent
+        return False
+
+    @staticmethod
+    def message() -> str:
+        return tr('ごみ箱への移動待ちのため開けません。操作をキャンセルすると開けます。')
 
 
 def capture_recycle_sources(paths, cancelled):

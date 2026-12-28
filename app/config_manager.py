@@ -16,6 +16,7 @@ from PySide6.QtCore import QObject, Signal
 from .browser_sort import normalize_browser_random_seed, normalize_browser_sort_key
 from .browser_thumbnail_grid import DEFAULT_THUMBNAIL_ARRANGEMENT, normalize_thumbnail_arrangement
 from .folder_sort_rules import SORT_RULES_KEY, normalize_folder_sort_rules
+from .folder_cover import normalize_folder_cover_priority
 from .thumbnail_render import THUMBNAIL_ENCODER_QUALITY, normalize_thumbnail_webp_quality
 from .i18n import detect_windows_ui_language, normalize_ui_language
 
@@ -216,6 +217,7 @@ class ConfigManager(QObject):
         "browser_preserve_search_for_viewer_roundtrip": True,
         "browser_display_density": "standard",
         "browser_thumbnail_arrangement": DEFAULT_THUMBNAIL_ARRANGEMENT,
+        "browser_folder_cover_priority": "image_first",
         "browser_item_spacing_x": 0,
         "browser_item_spacing_y": 0,
         "browser_cell_padding": 0,
@@ -925,6 +927,9 @@ class ConfigManager(QObject):
             ]
         normalized["browser_thumbnail_arrangement"] = normalize_thumbnail_arrangement(
             normalized.get("browser_thumbnail_arrangement")
+        )
+        normalized["browser_folder_cover_priority"] = normalize_folder_cover_priority(
+            normalized.get("browser_folder_cover_priority")
         )
         for key in ("browser_item_spacing_x", "browser_item_spacing_y"):
             normalized[key] = cls._clamped_int(

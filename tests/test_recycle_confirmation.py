@@ -1,5 +1,8 @@
+from concurrent.futures import Future
+from io import BytesIO
 from pathlib import Path
 from threading import Event, current_thread
+from zipfile import ZipFile
 
 from PIL import Image
 from PySide6.QtWidgets import QMessageBox
@@ -11,6 +14,7 @@ from app.application_controller import ApplicationController, FileOperationClose
 from app.config_manager import ConfigManager
 from app.file_operation_queue import FileOperationQueue, FileOperationQueueState
 from app.file_operation_service import FileOperationKind, FileOperationRequest, FileOperationService
+from tests.test_application_controller import finish_viewer_open
 from tests.test_browser_file_operations import (
     MovingRecycleBin, close_window, finish_operation, make_window,
     select_paths,
@@ -67,6 +71,236 @@ def _controller(tmp_path, qapp, service, folder, *, viewer=False):
     except BaseException:
         _finish_controller_shutdown(controller, qapp)
         raise
+
+
+@pytest.mark.parametrize('action', [
+    'resume', 'replace', 'missing', 'cancel', 'browser_close', 'app_shutdown',
+    'decline_close', 'live_viewer', 'failed_flush',
+])
+def test_recycle_after_viewer_release(tmp_path, qapp, monkeypatch, action):
+    shelf = tmp_path / 'books'
+    shelf.mkdir()
+    archive = shelf / '開いた本.zip'
+    other = shelf / 'other.txt'
+    other.write_text('other')
+    payload = BytesIO()
+    Image.new('RGB', (48, 72), 'navy').save(payload, 'PNG')
+    with ZipFile(archive, 'w') as output:
+        for page in range(4):
+            output.writestr(f'{page}.png', payload.getvalue())
+
+    adapter = MovingRecycleBin(tmp_path / 'fake-bin')
+    controller, browser = _controller(tmp_path, qapp, FileOperationService(adapter), shelf)
+    queue = controller.file_operation_queue
+    questions = []
+    submitted = []
+    queue.operation_preparing.connect(submitted.append)
+
+    def answer(*args):
+        questions.append(args[1])
+        if action == 'decline_close' and len(questions) == 2:
+            return QMessageBox.StandardButton.No
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, 'question', answer)
+    monkeypatch.setattr(QMessageBox, 'warning', lambda *_: QMessageBox.StandardButton.Ok)
+    barrier = Future()
+    try:
+        viewer = controller.open_path(archive)
+        finish_viewer_open(qapp, viewer)
+        runtime = viewer.book_session.viewer_runtime
+        _wait_until(qapp, lambda: runtime.cached_unit_count and not runtime.has_unfinished_tasks())
+        select_paths(browser, [archive])
+        original = _confirmed((archive,))
+        lifecycle = viewer._shutdown_lifecycle
+        hidden = action not in ('live_viewer', 'decline_close')
+        if hidden:
+            viewer.close()
+            lifecycle.stop_timer()
+        if action in ('replace', 'missing', 'failed_flush'):
+            monkeypatch.setattr(controller.pdfium_service, 'flush_async', lambda: barrier)
+        assert browser.move_selected_to_recycle_bin()
+        _wait_until(qapp, lambda: not browser._recycle_selection.pending)
+        assert len(questions) == (1 if hidden else 2)
+        if action == 'decline_close':
+            assert not viewer._close_pending and browser._pending_recycle is None
+            assert not submitted and archive.exists()
+            return
+        assert browser._pending_recycle.request.planned_sources == original
+        assert browser.thumbnail_provider._held_for_recycle(archive)
+        assert not browser.thumbnail_provider._held_for_recycle(other)
+        assert not submitted and archive.exists()
+        if action == 'resume':
+            select_paths(browser, [other])
+            assert not browser.move_selected_to_recycle_bin()
+            browser._resume_pending_recycle()
+            assert not submitted
+        elif action == 'cancel':
+            browser.cancel_operation_button.click()
+        elif action == 'browser_close':
+            browser.close()
+        elif action == 'app_shutdown':
+            controller.shutdown()
+        if action in ('cancel', 'browser_close', 'app_shutdown'):
+            assert browser._pending_recycle is None
+            assert not browser.thumbnail_provider._held_for_recycle(archive)
+            browser._resume_pending_recycle()
+            lifecycle.continue_close()
+            _wait_until(qapp, lambda: not controller.viewers_using_paths((str(archive),)))
+            assert not submitted and archive.exists()
+            return
+        if hidden:
+            lifecycle.continue_close()
+        if action in ('replace', 'missing', 'failed_flush'):
+            # Wait until Windows has released the ZIP, but keep the last
+            # document-close barrier pending while changing its name.
+            _wait_until(qapp, lambda: browser._pending_recycle.flush is barrier)
+            assert controller.book_preparation.session is None
+            assert not submitted
+            if action == 'replace':
+                _replace_file(archive)
+            elif action == 'missing':
+                archive.rename(shelf / 'moved.zip')
+            barrier.set_result(action != 'failed_flush')
+        _wait_until(qapp, lambda: browser._pending_recycle is None)
+        browser._resume_pending_recycle()
+        assert not controller.viewers_using_paths((str(archive),))
+        if action == 'failed_flush':
+            assert not browser.thumbnail_provider._held_for_recycle(archive)
+            assert not submitted and archive.exists()
+            return
+        assert queue.wait_for_done(3000)
+        assert not browser.thumbnail_provider._held_for_recycle(archive)
+        assert len(submitted) == 1 and submitted[0].planned_sources == original
+        assert other.exists() and len(questions) == (1 if hidden else 2)
+        if action in ('replace', 'missing'):
+            assert not adapter.paths and len(queue.history[-1].failures) == 1
+            if action == 'replace':
+                assert archive.read_text() == 'different file at the same path'
+        else:
+            assert adapter.paths == [str(archive)] and not archive.exists()
+    finally:
+        _finish_controller_shutdown(controller, qapp)
+
+
+@pytest.mark.parametrize('case', ['cancel', 'folder', 'complete', 'reject', 'failure', 'queue_cancel'])
+def test_recycle_blocks_reopen_until_release(tmp_path, qapp, monkeypatch, case):
+    from app import book_session
+    from app.single_instance import InstanceMessage
+
+    shelf = tmp_path / 'books'
+    shelf.mkdir()
+    target = shelf / ('本' if case == 'folder' else '本.zip')
+    archive = target
+    if case == 'folder':
+        archive = target / 'sub' / '本.zip'
+        archive.parent.mkdir(parents=True)
+    payload = BytesIO()
+    Image.new('RGB', (48, 72), 'navy').save(payload, 'PNG')
+    with ZipFile(archive, 'w') as book:
+        book.writestr('1.png', payload.getvalue())
+    other = shelf / '本.zip2.zip'
+    other.write_bytes(archive.read_bytes())
+    adapter = MovingRecycleBin(tmp_path / 'bin', fail=case == 'failure')
+    controller, browser = _controller(tmp_path, qapp, FileOperationService(adapter), shelf)
+    monkeypatch.setattr(QMessageBox, 'question', lambda *_: QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(QMessageBox, 'warning', lambda *_: QMessageBox.StandardButton.Ok)
+    queue = controller.file_operation_queue
+    ready = Event()
+    lifecycle = None
+    try:
+        viewer = controller.open_path(archive)
+        finish_viewer_open(qapp, viewer)
+        if browser.current_path != shelf:
+            assert browser.navigate_to(shelf)
+            assert browser.wait_for_scan()
+        select_paths(browser, [target])
+        viewer.close()
+        lifecycle = viewer._shutdown_lifecycle
+        lifecycle.stop_timer()
+        assert browser.move_selected_to_recycle_bin()
+        _wait_until(qapp, lambda: browser._pending_recycle is not None)
+        calls = []
+        original = book_session._invoke_source_factory
+
+        def record(factory, path, **kwargs):
+            calls.append(path)
+            return original(factory, path, **kwargs)
+
+        monkeypatch.setattr(book_session, '_invoke_source_factory', record)
+        index = browser.item_model.index(browser.item_model.row_for_path(target), 0)
+        browser.open_item(index)
+        assert 'ごみ箱への移動待ち' in browser.statusBar().currentMessage()
+        browser.open_item(index, open_in_new_window=True)
+        assert browser.current_path == shelf
+        assert controller.open_path(archive, open_in_new_window=True) is None
+        assert controller.open_path(str(archive).upper()) is None
+        assert controller.handle_open_request(InstanceMessage(paths=(str(archive),), new_window=True))
+        assert not controller.viewer_windows
+        unrelated = controller.open_path(other, open_in_new_window=True)
+        finish_viewer_open(qapp, unrelated)
+        assert not unrelated.open_path(archive)
+        assert controller._handle_viewer_open_request(str(archive), True, unrelated) is None
+        assert not controller._open_path_in_viewer(unrelated, archive)
+        assert unrelated.book_session.current_path == other
+        assert archive not in calls and not adapter.paths
+
+        if case in ('cancel', 'folder'):
+            browser.cancel_operation_button.click()
+            reopened = controller.open_path(archive, open_in_new_window=True)
+            assert reopened is not None
+            finish_viewer_open(qapp, reopened)
+            assert reopened.book_session.current_path == archive
+            lifecycle.continue_close()
+            lifecycle = None
+            reopened.close()
+            _wait_until(qapp, lambda: not controller.viewers_using_paths((str(archive),)))
+            browser._resume_pending_recycle()
+            assert not adapter.paths and not queue.busy and archive.exists()
+            return
+
+        # Exercise reentry before enqueue, from operation_queued, and while
+        # queued behind a different operation whose execution gate is closed.
+        monkeypatch.setattr(queue, '_execution_ready', ready.is_set)
+        blocker = tmp_path / 'unrelated.txt'
+        blocker.write_text('file')
+        assert queue.enqueue(FileOperationRequest(800, FileOperationKind.RENAME,
+                             (str(blocker),), new_name='renamed.txt'))
+        attempts = []
+        execute = queue.execute
+
+        def enqueue(request):
+            attempts.append(controller.open_path(archive, open_in_new_window=True))
+            return False if case == 'reject' else execute(request)
+
+        monkeypatch.setattr(queue, 'execute', enqueue)
+        queue.operation_queued.connect(lambda _: attempts.append(controller.open_path(archive)))
+        lifecycle.continue_close()
+        lifecycle = None
+        _wait_until(qapp, lambda: browser._pending_recycle is None)
+        if case == 'reject':
+            assert attempts == [None]
+        else:
+            assert attempts == [None, None] and len(queue.queued_requests) == 1
+            assert controller.open_path(archive) is None
+            if case == 'queue_cancel':
+                assert queue.cancel(queue.queued_requests[0].operation_id)
+                assert not controller.file_operation_coordinator.recycle_paths.contains(archive)
+        ready.set()
+        assert queue.wait_for_done(5000)
+        assert adapter.paths == ([] if case in ('reject', 'queue_cancel') else [str(archive)])
+        if case == 'complete':
+            assert not archive.exists()
+            archive.write_bytes(other.read_bytes())
+        reopened = controller.open_path(archive, open_in_new_window=True)
+        assert reopened is not None
+        finish_viewer_open(qapp, reopened)
+        assert reopened.book_session.current_path == archive
+    finally:
+        ready.set()
+        if lifecycle is not None:
+            lifecycle.continue_close()
+        _finish_controller_shutdown(controller, qapp)
 
 
 @pytest.mark.parametrize('viewer', [False, True])

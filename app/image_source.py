@@ -14,7 +14,7 @@ import zipfile
 from collections import OrderedDict
 from contextlib import ExitStack
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import ceil
 from pathlib import Path
 
@@ -23,6 +23,7 @@ from PIL import Image, ImageOps
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QSize
 from PySide6.QtGui import QImage, QImageIOHandler, QImageReader
 from .qt_image_reader import read_qimage
+from .recycle_selection import RecyclePathHolds
 
 from .archive_backend import (
     ArchiveEntry,
@@ -652,6 +653,22 @@ class FolderListingSnapshot:
     # Admission evidence does not certify current bytes or permit a read.
     image_availability: tuple[tuple[str, bool | None], ...] = ()
 
+    def with_pages(
+        self, images: tuple[str, ...], *, stale: set[str] | None = None,
+    ) -> FolderListingSnapshot:
+        """Keep Browser order, dropping evidence for removed or replaced pages."""
+        known = set(images)
+        if stale:
+            known.difference_update(stale)
+        return replace(
+            self, image_ids=images,
+            selected_index=images.index(self.selected_image) if self.selected_image in images else None,
+            fingerprints=tuple(row for row in self.fingerprints if row[0] in known),
+            image_availability=tuple(row for row in self.image_availability
+                                     if isinstance(row, tuple) and len(row) == 2
+                                     and isinstance(row[0], str) and row[0] in known),
+        )
+
 
 @dataclass(frozen=True)
 class SevenZipListingSnapshot:
@@ -964,6 +981,9 @@ class FolderImageSource(ImageSource):
         self.listing_snapshot = (
             listing_snapshot if self._image_snapshot is not None else None
         )
+        self.recycle_roots: frozenset[str] = frozenset()
+        self.missing_recycle_pages: frozenset[str] = frozenset()
+        self.recycle_order_snapshot: FolderListingSnapshot | None = None
         self._listed_images: tuple[str, ...] | None = self._image_snapshot
         self._identity_indexes: dict[str, int] | None = (
             self._build_identity_indexes(self._image_snapshot)
@@ -979,6 +999,53 @@ class FolderImageSource(ImageSource):
         }
         if not self.source_path.is_dir():
             raise ImageSourceError(tr('フォルダが見つかりません: {p0}', p0=self.source_path))
+
+    def relevant_recycle_roots(self, roots: frozenset[str]) -> frozenset[str]:
+        if not roots:
+            return roots
+        prefix = self._path_identity(self.source_path).rstrip(os.sep) + os.sep
+        return frozenset(root for root in roots if root.startswith(prefix))
+
+    def prepare_recycle_listing(
+        self, roots: frozenset[str], recheck: frozenset[str],
+    ) -> tuple[str, ...]:
+        """Filter once before publishing this source to any page or thumbnail worker."""
+        self.recycle_roots = self.relevant_recycle_roots(roots)
+        images = tuple(self.list_images())
+        recheck = self.relevant_recycle_roots(recheck) - self.recycle_roots
+        snapshot = self.listing_snapshot
+        # A fresh directory walk already excludes held paths and reflects
+        # current existence. Only a precomputed snapshot needs refiltering.
+        if self._image_snapshot is None or not (self.recycle_roots or recheck):
+            return images
+        # Browser availability evidence predates the operation. Check released
+        # entries on the open worker, including partial failures and cancellation.
+        if recheck:
+            stale = set()
+
+            def retained(path: str) -> bool:
+                if not RecyclePathHolds.matches(path, recheck):
+                    return True
+                stale.add(path)
+                self._file_size_cache.pop(self._path_identity(path), None)
+                return local_image_candidate(path) and os.path.isfile(path)
+
+            images = tuple(path for path in images if retained(path))
+            if snapshot is not None:
+                self.missing_recycle_pages = frozenset(
+                    path for path in snapshot.image_ids if RecyclePathHolds.matches(path, recheck)
+                ).difference(images)
+                snapshot = snapshot.with_pages(images, stale=stale)
+        if self.recycle_roots:
+            self.recycle_order_snapshot = snapshot
+            images = tuple(path for path in images if not RecyclePathHolds.matches(path, self.recycle_roots))
+            if snapshot is not None:
+                snapshot = snapshot.with_pages(images)
+        self._listed_images = images
+        self._identity_indexes = self._build_identity_indexes(images)
+        self._image_snapshot = images
+        self.listing_snapshot = snapshot
+        return images
 
     def _known_local_snapshot_paths(
         self,
@@ -1028,9 +1095,14 @@ class FolderImageSource(ImageSource):
             return list(self._listed_images)
         try:
             if self.recursive:
+                def excluded(path: str) -> bool:
+                    return self._path_identity(path) in self.recycle_roots
+
                 files = [
                     path
-                    for path in walk_local_files(self.source_path)
+                    for path in walk_local_files(
+                        self.source_path, exclude=excluded if self.recycle_roots else None,
+                    )
                     if (
                         path.is_file()
                         and path.suffix.lower() in SUPPORTED_EXTENSIONS
@@ -1044,6 +1116,8 @@ class FolderImageSource(ImageSource):
                 require_local(self.source_path)
                 with os.scandir(self.source_path) as entries:
                     for entry in entries:
+                        if self.recycle_roots and self._path_identity(entry.path) in self.recycle_roots:
+                            continue
                         if (
                             os.path.splitext(entry.name)[1].lower()
                             not in SUPPORTED_EXTENSIONS

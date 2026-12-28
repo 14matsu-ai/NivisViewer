@@ -13,6 +13,7 @@ import heapq
 import inspect
 import logging
 import os
+import stat
 from pathlib import Path
 from threading import Event, Lock
 from time import monotonic
@@ -40,6 +41,7 @@ from .xcf_raster_reader import DeferXcf, xcf_worker_scope
 from .file_preview import PreviewResult, PreviewResultKind, PreviewSource
 from .folder_cover import (
     ZIPPLA_COVER_NAME, cover_candidates, is_cover_artifact_name, resolve_folder_cover,
+    normalize_folder_cover_priority,
 )
 from .image_work_coordinator import ImageWorkCoordinator, ImageWorkPriority
 from .image_source import EXTERNAL_ARCHIVE_EXTENSIONS, SUPPORTED_EXTENSIONS, SevenZipImageSource
@@ -47,6 +49,7 @@ from .pdf_backend import PageRenderSpec, PdfRenderPriority
 from .creative_image_decoder import decode_creative_thumbnail
 from .psd_decoder import decode_psd_thumbnail
 from .preview_provider_registry import PreviewProviderRegistry
+from .ffmpeg_thumbnail_backend import VIDEO_PREVIEW_EXTENSIONS
 from .supported_formats import (
     CREATIVE_PROJECT_EXTENSIONS,
     PSD_EXTENSIONS,
@@ -118,6 +121,35 @@ def _failure_kind(exc) -> ThumbnailFailureKind:
     }:
         return ThumbnailFailureKind.PERMANENT
     return ThumbnailFailureKind.TRANSIENT
+
+
+@dataclass(frozen=True)
+class _FolderPreview:
+    registry: PreviewProviderRegistry
+    priority: ThumbnailPriority
+    held: Callable[[Path], bool]
+    mode: str
+    video_variant: str
+
+    @property
+    def image_variant(self) -> str:
+        # Image-first and images-only choose the same image. Preserve their
+        # existing disk entries, including those made before video covers.
+        if self.mode in ("image_first", "images_only"):
+            return ""
+        return f"folder:{self.mode}:{self.video_variant}:image"
+
+    @property
+    def movie_variant(self) -> str:
+        if self.mode == "image_first":
+            return self.video_variant
+        return f"folder:{self.mode}:{self.video_variant}:video"
+
+    @property
+    def read_variants(self) -> str | tuple[str, str]:
+        if self.mode == "images_only" or self.video_variant == "__preview_disabled__":
+            return self.image_variant
+        return self.image_variant, self.movie_variant
 
 
 @dataclass(frozen=True)
@@ -533,6 +565,9 @@ class BrowserThumbnailProvider(QObject):
         self._zippla_cover_enabled = bool(
             (preview_settings or {}).get('browser_use_zippla_cover', False)
         )
+        self._folder_cover_priority = normalize_folder_cover_priority(
+            (preview_settings or {}).get("browser_folder_cover_priority")
+        )
         self._disk_cache_health_lock = Lock()
         # None means that the configured route has not been exercised yet.
         # An observed failure blocks unbounded far generation; a later
@@ -555,6 +590,7 @@ class BrowserThumbnailProvider(QObject):
         self._retrying_failures: set[tuple[str, int, tuple[object, ...]]] = set()
         self._changed_revisions = {}
         self._changing_paths = set()
+        self.recycle_paths = None
         self._quiet_results: dict[
             tuple[str, int, tuple[object, ...]],
             PreviewResultKind,
@@ -702,6 +738,7 @@ class BrowserThumbnailProvider(QObject):
         if item.path.suffix.casefold() in XCF_EXTENSIONS and not xcf_loading_enabled():
             return False
         if (self._closed or self._path_key(item.path) in self._changing_paths
+                or self._held_for_recycle(item.path)
                 or not self._revision_current(str(item.path), item.thumbnail_revision)):
             return False
         if disk_only and (not self._disk_cache_enabled or self._disk_cache is None):
@@ -871,13 +908,18 @@ class BrowserThumbnailProvider(QObject):
             self.capacity_released.emit()
         return cancelled
 
+    def _held_for_recycle(self, path: Path) -> bool:
+        return self.recycle_paths is not None and self.recycle_paths.contains(path)
+
     def release_file_handles(self, paths: tuple[str, ...], *, wait_msecs: int = 500) -> bool:
         """Cancel only matching source reads and await their handle release."""
         roots = tuple(self._path_key(path) for path in paths)
 
         def affected(worker):
             key = self._path_key(worker.item.path)
-            return any(key == root or key.startswith(root + os.sep) for root in roots)
+            return any(key == root or key.startswith(root + os.sep)
+                       or (worker.item.kind is BrowserItemKind.FOLDER and os.path.dirname(root) == key)
+                       for root in roots)
 
         return self._requests.release_source_handles(
             affected, self._try_take, wait_msecs=wait_msecs,
@@ -900,6 +942,7 @@ class BrowserThumbnailProvider(QObject):
 
         if (self._closed or self._paused
                 or self._path_key(item.path) in self._changing_paths
+                or self._held_for_recycle(item.path)
                 or not self._revision_current(str(item.path), item.thumbnail_revision)):
             return False
         requested_generation = self._generation if generation is None else generation
@@ -2150,12 +2193,29 @@ class BrowserThumbnailProvider(QObject):
         return self.begin_generation() if begin_generation else self._generation
 
     def update_preview_settings(self, settings: dict[str, object]) -> int:
+        if "browser_folder_cover_priority" in settings:
+            self._folder_cover_priority = normalize_folder_cover_priority(
+                settings["browser_folder_cover_priority"]
+            )
         if self._disk_cache is not None:
             invalidate = getattr(self._disk_cache, "invalidate_pending_writes", None)
             if callable(invalidate):
                 invalidate()
         self._preview_registry.update_settings(settings)
+        # Preview policy is not part of a directory's scanned revision.
+        # Retain unrelated image, archive and PDF thumbnails.
+        for key in tuple(self._cache):
+            if key[2][0] in (BrowserItemKind.FOLDER, BrowserItemKind.OTHER):
+                self._evict_browser_cache_key(key)
         return self.begin_generation()
+
+    def set_folder_cover_priority(self, value: object) -> int:
+        self._folder_cover_priority = normalize_folder_cover_priority(value)
+        generation = self.begin_generation()
+        for key in tuple(self._cache):
+            if key[2][0] is BrowserItemKind.FOLDER:
+                self._evict_browser_cache_key(key)
+        return generation
 
     def set_zippla_cover_enabled(self, enabled: bool) -> int:
         self._zippla_cover_enabled = bool(enabled)
@@ -2319,6 +2379,7 @@ class BrowserThumbnailProvider(QObject):
         capture_source_identity: bool = False,
         preferred_folder_cover: Path | None = None,
         use_zippla_cover: bool = False,
+        folder_preview: _FolderPreview | None = None,
     ) -> ThumbnailLoadResult:
         from .vector_image_decoder import vector_context
         with vector_context(pdfium_service, cancel_token, pdf_render_priority):
@@ -2326,6 +2387,7 @@ class BrowserThumbnailProvider(QObject):
                 item, size, archive_backend_registry, cancel_token, pdfium_service,
                 pdf_render_priority, smart_crop_cache, page_count_callback,
                 capture_source_identity, preferred_folder_cover, use_zippla_cover,
+                folder_preview,
             )
 
     @staticmethod
@@ -2341,6 +2403,7 @@ class BrowserThumbnailProvider(QObject):
         capture_source_identity: bool = False,
         preferred_folder_cover: Path | None = None,
         use_zippla_cover: bool = False,
+        folder_preview: _FolderPreview | None = None,
     ) -> ThumbnailLoadResult:
         spec = (
             size
@@ -2367,6 +2430,7 @@ class BrowserThumbnailProvider(QObject):
                     source_item=item if capture_source_identity else None,
                     preferred_cover=preferred_folder_cover,
                     use_zippla_cover=use_zippla_cover,
+                    folder_preview=folder_preview,
                 )
             if item.kind == BrowserItemKind.ARCHIVE:
                 if item.path.suffix.lower() in EXTERNAL_ARCHIVE_EXTENSIONS:
@@ -2475,6 +2539,19 @@ class BrowserThumbnailProvider(QObject):
             if item.kind is BrowserItemKind.OTHER
             else None
         )
+        held_children = False
+        folder_preview = None
+        if item.kind is BrowserItemKind.FOLDER:
+            registry = self._preview_registry
+            folder_preview = _FolderPreview(
+                registry, ThumbnailPriority(thumbnail_priority), self._held_for_recycle,
+                self._folder_cover_priority if registry.video_enabled else "images_only",
+                registry.video_cache_variant(),
+            )
+            disk_entry_path = folder_preview.read_variants
+            held_children = self.recycle_paths is not None and any(
+                os.path.dirname(root) == failure_key[0] for root in self.recycle_paths.snapshot
+            )
         preferred_cover = (
             resolve_folder_cover(
                 item.path, use_zippla_cover=self._zippla_cover_enabled,
@@ -2488,7 +2565,7 @@ class BrowserThumbnailProvider(QObject):
             cached = None
             if self._disk_cache_enabled and disk_cache is not None:
                 get_saved = getattr(disk_cache, 'get_offline_preview', None)
-                if callable(get_saved):
+                if callable(get_saved) and not (folder_preview and folder_preview.image_variant):
                     cached = get_saved(item)
             with self._failure_lock:
                 self._quiet_results[failure_key] = PreviewResultKind.UNAVAILABLE
@@ -2517,7 +2594,7 @@ class BrowserThumbnailProvider(QObject):
                 disk_cache_available = False
             if not disk_cache_available:
                 self._record_disk_cache_write_availability(False)
-        if disk_cache_available and not skip_disk:
+        if disk_cache_available and not skip_disk and not held_children:
             # Capture before lookup, not on GUI delivery: pruning can commit
             # after the read validates but before its result reaches the owner.
             admission_revision = getattr(disk_cache, 'admission_revision', None)
@@ -2690,7 +2767,12 @@ class BrowserThumbnailProvider(QObject):
                     capture_source_identity=capture_save_identity,
                     preferred_folder_cover=preferred_cover,
                     use_zippla_cover=self._zippla_cover_enabled,
+                    folder_preview=folder_preview,
                 )
+                if held_children:
+                    result = replace(result, persist_to_disk=False, cache_in_memory=False,
+                                     result_kind=result.result_kind if result.image is not None
+                                     else PreviewResultKind.CANCELLED)
         else:
             source_identity = (
                 ThumbnailSourceIdentity.capture(item)
@@ -3395,7 +3477,7 @@ class BrowserThumbnailProvider(QObject):
                         (
                             self._preview_registry.disk_cache_variant(request.item)
                             if request.item.kind is BrowserItemKind.OTHER
-                            else None
+                            else request.entry_path if request.item.kind is BrowserItemKind.FOLDER else None
                         ),
                     )
                 except Exception:
@@ -3647,6 +3729,8 @@ class BrowserThumbnailProvider(QObject):
         cancel_token=None,
         *,
         include_zippla_image: bool = False,
+        videos: list[Path] | None = None,
+        mixed_order: bool = False,
     ) -> list[Path]:
         candidates: list[Path] = []
         require_local(folder)
@@ -3658,16 +3742,18 @@ class BrowserThumbnailProvider(QObject):
                     entry.name, use_zippla_cover=not include_zippla_image,
                 ):
                     continue
-                if (
-                    Path(entry.name).suffix.lower()
-                    not in BROWSER_IMAGE_EXTENSIONS
-                ):
+                suffix = Path(entry.name).suffix.lower()
+                if suffix not in BROWSER_IMAGE_EXTENSIONS:
+                    if videos is not None and suffix in VIDEO_PREVIEW_EXTENSIONS:
+                        videos.append(Path(entry.path))
                     continue
                 try:
                     if local_image_candidate(entry.path) and entry.is_file(follow_symlinks=True):
                         candidates.append(Path(entry.path))
                 except OSError:
                     continue
+        if mixed_order and videos:
+            return candidates  # Sort once together with videos.
         return natsorted(candidates, key=lambda path: path.name)
 
     @staticmethod
@@ -3697,11 +3783,16 @@ class BrowserThumbnailProvider(QObject):
         source_item: BrowserItem | None = None,
         preferred_cover: Path | None = None,
         use_zippla_cover: bool = False,
+        folder_preview: _FolderPreview | None = None,
     ) -> ThumbnailLoadResult:
+        mode = folder_preview.mode if folder_preview else "images_only"
+        videos = [] if mode != "images_only" else None
         try:
             candidates = BrowserThumbnailProvider._folder_image_candidates(
                 folder,
                 cancel_token,
+                videos=videos,
+                mixed_order=mode == "natural",
             )
         except InterruptedError:
             return ThumbnailLoadResult(
@@ -3726,38 +3817,71 @@ class BrowserThumbnailProvider(QObject):
         special_covers = list(cover_candidates(folder, use_zippla_cover=use_zippla_cover))
         if preferred_cover is not None and local_image_candidate(preferred_cover):
             special_covers.insert(0, preferred_cover)
+        automatic = candidates
+        if videos:
+            if mode == "natural":
+                automatic = natsorted((*candidates, *videos), key=lambda path: path.name)
+            elif mode == "video_first":
+                automatic = natsorted(videos, key=lambda path: path.name) + candidates
+            elif not page_count:
+                automatic = natsorted(videos, key=lambda path: path.name)
+
+        pending = None
+        failed_earlier = False
         seen: set[str] = set()
-        ordered = []
-        for path in (*special_covers, *candidates):
-            key = BrowserThumbnailProvider._path_key(path)
-            if key not in seen:
-                ordered.append(path)
-                seen.add(key)
-        for path in ordered:
+        for path in (*special_covers, *automatic):
             if BrowserThumbnailProvider._is_cancelled(cancel_token):
-                return ThumbnailLoadResult(
-                    None,
-                    result_kind=PreviewResultKind.CANCELLED,
-                    persist_to_disk=False,
-                    page_count=page_count,
+                return ThumbnailLoadResult(None, result_kind=PreviewResultKind.CANCELLED,
+                                           page_count=page_count, persist_to_disk=False)
+            key = BrowserThumbnailProvider._path_key(path)
+            if key in seen or (folder_preview and folder_preview.held(path)):
+                continue
+            seen.add(key)
+            if folder_preview and path.suffix.casefold() in VIDEO_PREVIEW_EXTENSIONS:
+                if not local_image_candidate(path):
+                    continue
+                try:
+                    info = path.stat()
+                except OSError:
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                video = BrowserItem(path.name, path, BrowserItemKind.OTHER, info.st_mtime,
+                                    file_size=info.st_size, modified_time_ns=info.st_mtime_ns,
+                                    extension=path.suffix.casefold(), openable_by_nivisviewer=False)
+                identity = (ThumbnailSourceIdentity.capture(source_item, cover_path=path)
+                            if source_item is not None else None)
+                preview = folder_preview.registry.generate(
+                    video, spec, priority=folder_preview.priority, cancel_token=cancel_token,
                 )
-            source_identity = (
-                ThumbnailSourceIdentity.capture(source_item, cover_path=path)
-                if source_item is not None
-                else None
-            )
-            image = BrowserThumbnailProvider._load_image_path(
-                path,
-                spec,
-                smart_crop_cache,
-            )
-            if image is not None:
-                return ThumbnailLoadResult(
-                    image,
-                    path,
-                    page_count=page_count,
-                    source_identity=source_identity,
-                )
+                if (preview.kind is PreviewResultKind.CANCELLED or folder_preview.held(path)
+                        or BrowserThumbnailProvider._is_cancelled(cancel_token)):
+                    return ThumbnailLoadResult(None, result_kind=PreviewResultKind.CANCELLED,
+                                               page_count=page_count, persist_to_disk=False)
+                if preview.ready:
+                    return replace(ThumbnailLoadResult.from_preview(preview),
+                                   cover_path=path, source_identity=identity, page_count=page_count,
+                                   persist_to_disk=preview.persist_to_disk and not failed_earlier,
+                                   entry_path=folder_preview.movie_variant)
+                if preview.kind is PreviewResultKind.PENDING and pending is None:
+                    pending = ThumbnailLoadResult(None, provisional_image=preview.provisional_image,
+                                                  result_kind=preview.kind, page_count=page_count,
+                                                  persist_to_disk=False, cache_in_memory=False)
+            else:
+                identity = (ThumbnailSourceIdentity.capture(source_item, cover_path=path)
+                            if source_item is not None else None)
+                image = BrowserThumbnailProvider._load_image_path(path, spec, smart_crop_cache)
+                if image is not None:
+                    return ThumbnailLoadResult(
+                        image, path, page_count=page_count, source_identity=identity,
+                        entry_path=folder_preview.image_variant if folder_preview else "",
+                        persist_to_disk=not failed_earlier,
+                    )
+            # Only the chosen file is fingerprinted. A repaired earlier file
+            # would not invalidate a persisted fallback.
+            failed_earlier = True
+        if pending is not None:
+            return pending
         return ThumbnailLoadResult(
             None,
             result_kind=PreviewResultKind.NO_CONTENT,
@@ -4146,6 +4270,8 @@ class BrowserThumbnailProvider(QObject):
             self._collect_owned_workers()
         if self._closed or self._paused or worker.cancelled.is_set():
             return False
+        if self._held_for_recycle(worker.item.path):
+            return False
         if worker not in self._owned_workers:
             if len(self._owned_workers) >= 256:
                 return False  # Quiesce before growing unconsumed native ownership.
@@ -4352,7 +4478,7 @@ class BrowserThumbnailProvider(QObject):
         """Bounded acquisition; saved-only requests never hand off to generation."""
         if self._closed or self._paused or generation != self._generation:
             return "blocked"
-        if self._path_key(item.path) in self._changing_paths:
+        if self._path_key(item.path) in self._changing_paths or self._held_for_recycle(item.path):
             # Skip this row until the quiet-release callback invalidates it;
             # a growing download must not block unrelated background rows.
             return "settled"

@@ -14,6 +14,7 @@ from .file_operation_service import (
 from .file_operation_worker import FileOperationExecutor
 from .file_operation_queue import FileOperationQueue
 from .metadata_store import MetadataStore
+from .recycle_selection import RecyclePathHolds
 
 
 class FileOperationCoordinator(QObject):
@@ -36,6 +37,7 @@ class FileOperationCoordinator(QObject):
     ) -> None:
         super().__init__(parent)
         self.metadata_store = metadata_store
+        self.recycle_paths = RecyclePathHolds()
         self._undo_entries = ()
         self.queue = queue
         self.executor = (
@@ -62,8 +64,20 @@ class FileOperationCoordinator(QObject):
 
     def execute(self, request: FileOperationRequest) -> bool:
         backend = self.queue or self.executor
-        if request.operation is FileOperationKind.RECYCLE and not request.has_confirmed_recycle_sources:
-            return False
+        if request.operation is FileOperationKind.RECYCLE:
+            if not request.has_confirmed_recycle_sources:
+                return False
+            # Reserve before enqueue can synchronously notify observers. A
+            # deferred Browser request already owns this same reservation.
+            if not self.recycle_paths.hold(request):
+                return False
+            accepted = False
+            try:
+                accepted = bool(backend and backend.execute(request))
+                return accepted
+            finally:
+                if not accepted:
+                    self.recycle_paths.release(request.request_id)
         if request.operation is FileOperationKind.UNDO:
             entries = self._undo_entries
             if (self.busy or not entries
@@ -93,6 +107,8 @@ class FileOperationCoordinator(QObject):
 
     @Slot(object)
     def _on_completed(self, result: FileOperationResult) -> None:
+        if result.operation is FileOperationKind.RECYCLE:
+            self.recycle_paths.release(result.request_id)
         # Unsupported and undo operations deliberately clear the one-step journal.
         self._undo_entries = result.undo_entries if result.operation is not FileOperationKind.UNDO else ()
         metadata_warnings: list[str] = []

@@ -1329,6 +1329,7 @@ class BrowserItemModel(QAbstractListModel):
             self._key(item.path)
             for item in self._source_items
             if str(item.preview_kind or "").casefold() == wanted
+            or (wanted == "folder_cover" and item.kind is BrowserItemKind.FOLDER)
         }
         changed = [
             key
