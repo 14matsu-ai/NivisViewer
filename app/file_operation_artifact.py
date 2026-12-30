@@ -6,13 +6,12 @@ from .i18n import tr
 import logging
 import os
 import re
-import shutil
 import stat
 import uuid
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from .file_operation_undo import UndoStamp, publication_stamp, safe_stamp
 from .windows_filename import MAX_WINDOWS_FILENAME_UNITS
 
 
@@ -122,53 +121,82 @@ class FileOperationArtifactPolicy:
             )
         raise ValueError("artifact nesting exceeds the safe recovery limit")
 
+    @staticmethod
+    def parent_stamp(path: str) -> UndoStamp:
+        parent = publication_stamp(os.path.dirname(os.path.abspath(path)))
+        if not parent or not parent.device or parent.kind != stat.S_IFDIR:
+            raise OSError(tr("親フォルダの同一性を確認できません"))
+        return parent
+
     @classmethod
-    def cleanup_staging_path(
-        cls,
-        path: str | Path,
-    ) -> ArtifactCleanupResult:
+    def cleanup_staging_path(cls, path: str | Path) -> ArtifactCleanupResult:
+        """Explicit single orphan removal. Never infer ownership of its children."""
         target = cls._absolute(path)
-        if not cls.is_internal_operation_artifact(target):
-            return ArtifactCleanupResult(
-                target,
-                False,
-                tr('内部一時ファイルではないため削除しません'),
-            )
         try:
-            if os.path.isdir(target) and not os.path.islink(target):
-                shutil.rmtree(target, onexc=cls._remove_readonly_artifact)
-            else:
-                try:
-                    os.unlink(target)
-                except PermissionError as exc:
-                    cls._remove_readonly_artifact(os.unlink, target, exc)
-        except FileNotFoundError:
-            return ArtifactCleanupResult(target, True)
+            stamp = publication_stamp(target)
+            return cls.cleanup_owned(target, {"": stamp} if stamp else {}, cls.parent_stamp(target))
         except OSError as exc:
             return ArtifactCleanupResult(target, False, str(exc))
-        return ArtifactCleanupResult(target, not os.path.lexists(target))
 
-    @staticmethod
-    def _remove_readonly_artifact(
-        function: Callable[[str], object], path: str, error: BaseException,
-    ) -> None:
-        # Only a failed removal inside the selected operation artifact may
-        # change attributes. Never follow a link to a user's original file.
-        if (
-            os.name != "nt"
-            or not isinstance(error, PermissionError)
-            or function not in {os.unlink, os.remove, os.rmdir}
-        ):
-            raise error
-        value = os.lstat(path)
-        if (
-            not (stat.S_ISREG(value.st_mode) or stat.S_ISDIR(value.st_mode))
-            or getattr(value, "st_file_attributes", 0) & 0x400
-            or value.st_mode & stat.S_IWRITE
-        ):
-            raise error
-        os.chmod(path, value.st_mode | stat.S_IWRITE, follow_symlinks=False)
-        function(path)
+    @classmethod
+    def cleanup_owned(
+        cls, path: str, stamps: dict[str, UndoStamp], parent: UndoStamp,
+    ) -> ArtifactCleanupResult:
+        """Remove recorded leaves first. rmdir is the only directory removal."""
+        root = cls._absolute(path)
+        if not cls.is_internal_operation_artifact(root):
+            return ArtifactCleanupResult(root, False, tr('内部一時ファイルではないため削除しません'))
+        error = tr("一時項目の同一性を確認できません")
+        base = os.path.dirname(root)
+
+        def require_directory(actual: UndoStamp | None, expected: UndoStamp | None) -> None:
+            if not actual or not expected or not expected.same_directory(actual):
+                raise OSError(error)
+
+        def check(relative: str, target: str, expected: UndoStamp) -> None:
+            require_directory(safe_stamp(base), parent)
+            ancestor = ""
+            if relative:
+                for part in relative.split(os.sep):
+                    directory = os.path.join(root, ancestor) if ancestor else root
+                    require_directory(publication_stamp(directory), stamps.get(ancestor))
+                    ancestor = os.path.join(ancestor, part)
+            actual = publication_stamp(target)
+            if expected.kind == stat.S_IFDIR:
+                require_directory(actual, expected)
+            elif actual != expected:
+                raise OSError(error)
+
+        failures = []
+        # Parents are always registered before their descendants.
+        for relative, expected in reversed(stamps.items()):
+            if not expected:
+                continue
+            target = os.path.join(root, relative) if relative else root
+            try:
+                check(relative, target, expected)
+                remove = os.rmdir if expected.kind == stat.S_IFDIR else os.unlink
+                try:
+                    remove(target)
+                except PermissionError:
+                    value = os.lstat(target)
+                    if os.name != "nt" or value.st_mode & stat.S_IWRITE or value.st_nlink > 1:
+                        raise
+                    check(relative, target, expected)
+                    os.chmod(target, value.st_mode | stat.S_IWRITE, follow_symlinks=False)
+                    check(relative, target, expected)
+                    remove(target)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                failures.append(str(exc))
+        try:
+            os.lstat(root)
+        except FileNotFoundError:
+            return ArtifactCleanupResult(root, True)
+        except OSError as exc:
+            failures.append(str(exc))
+        return ArtifactCleanupResult(root, False, failures[0] if failures else error)
 
     @classmethod
     def describe_artifact(

@@ -40,6 +40,8 @@ class Item:
     partially_completed: bool=False
     source_removed: bool=False
     source_exists_after: bool|None=None
+    published_stamp: object=None
+    original_parent: object=None
 @dataclass(frozen=True)
 class Result:
     operation: Kind
@@ -57,6 +59,8 @@ class Request:
     collision_policy:Collision=Collision.SKIP
     operation_id:str='1'
     undo_entries:tuple=()
+    planned_sources:tuple=()
+    return_parent:object=None
 @dataclass
 class Progress:
     request_id:int
@@ -95,7 +99,10 @@ class TempExecutor:
 
 
 def receipt(path,kind=Kind.COPY,source=None,**kw):
-    return make_undo_entries(Result(kind,(Item(str(source) if source else None,str(path),True,**kw),)))
+    parent = safe_stamp(source.parent) if source and kind in (Kind.RENAME, Kind.MOVE) else None
+    item = Item(str(source) if source else None, str(path), True, published_stamp=safe_stamp(path),
+                original_parent=parent, **kw)
+    return make_undo_entries(Result(kind, (item,)))
 
 
 def undo(path,entries,executor=None,cancelled=None):

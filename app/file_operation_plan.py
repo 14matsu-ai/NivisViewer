@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from .file_operation_identity import FileIdentity
+from .file_operation_identity import FileIdentity, ReplacementApproval
 
 from .i18n import tr
 
@@ -96,6 +96,7 @@ class FileConflict:
     destination_size: int | None = None
     source_mtime_ns: int | None = None
     destination_mtime_ns: int | None = None
+    replacement: ReplacementApproval | None = None
 
 
 @dataclass(frozen=True)
@@ -725,8 +726,23 @@ class FileOperationPlanner:
         message: str,
         allowed: tuple[ConflictResolution, ...],
     ) -> None:
-        source_info = FileOperationPlanner._path_info(source)
-        destination_info = FileOperationPlanner._path_info(destination)
+        approval = None
+        if (destination and ConflictResolution.REPLACE in allowed
+                and source and FileOperationPlanner._path_key(source) != FileOperationPlanner._path_key(destination)):
+            try:
+                parent = FileIdentity.from_stat(os.lstat(os.path.dirname(destination)))
+                target = FileIdentity.from_stat(os.lstat(destination))
+                origin = FileIdentity.from_stat(os.lstat(source))
+                approval = ReplacementApproval(origin, target, parent)
+            except OSError:
+                pass
+            if approval is None or not approval.matches(source, destination):
+                allowed = tuple(choice for choice in allowed if choice is not ConflictResolution.REPLACE)
+                approval = None
+        source_info = (("file", approval.source.size, approval.source.modified_ns)
+                       if approval else FileOperationPlanner._path_info(source))
+        destination_info = (("file", approval.target.size, approval.target.modified_ns)
+                            if approval else FileOperationPlanner._path_info(destination))
         conflicts.append(
             FileConflict(
                 uuid.uuid4().hex,
@@ -742,6 +758,7 @@ class FileOperationPlanner:
                 destination_info[1],
                 source_info[2],
                 destination_info[2],
+                approval,
             )
         )
 

@@ -14,6 +14,7 @@ from .file_operation_service import (
 from .file_operation_worker import FileOperationExecutor
 from .file_operation_queue import FileOperationQueue
 from .metadata_store import MetadataStore
+from .viewer_image_filters import relocate_folder_filters
 from .recycle_selection import RecyclePathHolds
 
 
@@ -37,6 +38,7 @@ class FileOperationCoordinator(QObject):
     ) -> None:
         super().__init__(parent)
         self.metadata_store = metadata_store
+        self.folder_filter_config = None
         self.recycle_paths = RecyclePathHolds()
         self._undo_entries = ()
         self.queue = queue
@@ -181,6 +183,16 @@ class FileOperationCoordinator(QObject):
                         flush_exact_moves()
                         sync_metadata("relocate_tree", item.source_path, item.destination_path)
             flush_exact_moves()
+        if self.folder_filter_config is not None and result.operation in (
+                FileOperationKind.RENAME, FileOperationKind.MOVE, FileOperationKind.UNDO):
+            relocate_folder_filters(self.folder_filter_config, (
+                (item.source_path, item.destination_path)
+                for root in result.items
+                for item in ((root,) if root.success else root.leaf_results())
+                if item.success and item.source_path and item.destination_path
+                and (item.operation or result.operation) in (FileOperationKind.RENAME, FileOperationKind.MOVE)
+                and item.source_is_directory is not False
+            ))
         if metadata_warnings:
             result = replace(
                 result,

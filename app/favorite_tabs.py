@@ -179,7 +179,10 @@ class FavoriteTabs(QTabWidget):
         rename = menu.addAction(tr("名前を変更"))
         delete = menu.addAction(tr("タブを削除"))
         delete.setEnabled(len(self.store.list_favorite_groups()) > 1)
-        action = menu.exec(self.tabBar().mapToGlobal(self.tabBar().tabRect(index).bottomLeft()))
+        try:
+            action = menu.exec(self.tabBar().mapToGlobal(self.tabBar().tabRect(index).bottomLeft()))
+        finally:
+            menu.deleteLater()
         if action is edit:
             self.edit_requested.emit(int(self.tabBar().tabData(index)))
         elif action is rename:

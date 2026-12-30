@@ -21,6 +21,8 @@ from typing import Callable
 
 from PySide6.QtCore import (
     QByteArray,
+    QObject,
+    QRunnable,
     QCoreApplication,
     QEvent,
     QItemSelectionModel,
@@ -361,6 +363,27 @@ class _PendingSystemOpen:
     is_directory: bool = False
 
 
+class _MenuAvailability(QObject):
+    ready = Signal(bool)
+
+
+class _MenuProbe(QRunnable):
+    def __init__(self, action, path, check):
+        super().__init__()
+        self.path = path
+        self.check = check
+        self.signals = _MenuAvailability()
+        # Qt disconnects this receiver when the transient menu is destroyed.
+        self.signals.ready.connect(action.setEnabled, Qt.ConnectionType.QueuedConnection)
+
+    def run(self):
+        try:
+            enabled = self.check(self.path)
+        except OSError:
+            enabled = False
+        self.signals.ready.emit(enabled)
+
+
 class _BrowserContextFilenameEdit(QLineEdit):
     """Read-only menu text selection; never a filename mutation surface."""
 
@@ -665,6 +688,8 @@ class BrowserWindow(QMainWindow):
             file_operation_coordinator
             or FileOperationCoordinator(self.metadata_store)
         )
+        # The shared coordinator can outlive the window that started the move.
+        self.file_operation_coordinator.folder_filter_config = self.config
         self._file_mutation_requests: dict[str, FileOperationRequest] = {}
         self._tree_watch_suspended = False
         self._tree_watch_original_disabled = False
@@ -875,6 +900,7 @@ class BrowserWindow(QMainWindow):
             int, tuple[FilePropertiesDialog, bool]
         ] = {}
         self._drop_probe_workers: set[FolderDropProbe] = set()
+        self._last_cover_change = None
         self._folder_cover_workers: set[FolderCoverWorker] = set()
         self.browser_main_drop = BrowserMainDropController(self)
         self.browser_main_drop.focus_request_ready.connect(
@@ -3211,8 +3237,6 @@ class BrowserWindow(QMainWindow):
         item = self.item_model.item_at(row) if row >= 0 else None
         if item is None or item.kind is not BrowserItemKind.FOLDER:
             return False
-        if not has_nivis_cover(folder):
-            return False
         return self._start_folder_cover_operation('clear', folder)
 
     def _start_folder_cover_operation(self, action: str, path: Path) -> bool:
@@ -3224,6 +3248,7 @@ class BrowserWindow(QMainWindow):
             if self._shutdown_prepared:
                 return
             if result.succeeded:
+                self._last_cover_change = (result.folder, action == "set")
                 if self.metadata_store is not None:
                     self.metadata_store.folder_cover_changed.emit(str(result.folder))
                 else:
@@ -10479,8 +10504,10 @@ class BrowserWindow(QMainWindow):
             selection_count == 1
             and item is not None
             and item.kind is not BrowserItemKind.FOLDER
-            and item.path.is_file()
         )
+        if selection_count == 1 and item is not None and item.kind is not BrowserItemKind.FOLDER:
+            probe = _MenuProbe(open_with_action, item.path, Path.is_file)
+            QThreadPool.globalInstance().start(probe)
         location_action.setEnabled(item is not None)
         if current_location_action is not None:
             current_location_action.setEnabled(item is not None)
@@ -10535,8 +10562,11 @@ class BrowserWindow(QMainWindow):
         )
         if clear_folder_cover_action is not None:
             clear_folder_cover_action.setEnabled(
-                has_nivis_cover(item.path) and not self._folder_cover_workers
+                self._last_cover_change == (item.path, True) and not self._folder_cover_workers
             )
+            if not self._folder_cover_workers:
+                probe = _MenuProbe(clear_folder_cover_action, item.path, has_nivis_cover)
+                QThreadPool.globalInstance().start(probe)
         menu.addSeparator()
         recycle_action = menu.addAction(tr('削除'))
         recycle_action.setEnabled(selection_count > 0 and not busy)
@@ -10546,7 +10576,10 @@ class BrowserWindow(QMainWindow):
         anchor = position
         if keyboard and not self.list_view.viewport().rect().contains(anchor):
             anchor = self.list_view.viewport().rect().center()
-        selected = menu.exec(self.list_view.viewport().mapToGlobal(anchor))
+        try:
+            selected = menu.exec(self.list_view.viewport().mapToGlobal(anchor))
+        finally:
+            menu.deleteLater()
         if tags_menu.changes():
             self.set_tags_for_paths(rating_paths, tags_menu.changes())
             return
@@ -10604,7 +10637,10 @@ class BrowserWindow(QMainWindow):
             new_action.setEnabled(False)
         menu.addSeparator()
         remove_action = menu.addAction(tr('お気に入りから削除'))
-        selected = menu.exec(self.bookmark_view.viewport().mapToGlobal(position))
+        try:
+            selected = menu.exec(self.bookmark_view.viewport().mapToGlobal(position))
+        finally:
+            menu.deleteLater()
         if selected == open_action:
             self.open_bookmark(index)
         elif selected == new_action:
@@ -10620,7 +10656,10 @@ class BrowserWindow(QMainWindow):
         menu = QMenu(self)
         edit_action = menu.addAction(tr('お気に入りを編集…'))
         if entry.kind == "separator":
-            selected = menu.exec(self.favorite_view.viewport().mapToGlobal(position))
+            try:
+                selected = menu.exec(self.favorite_view.viewport().mapToGlobal(position))
+            finally:
+                menu.deleteLater()
             if selected == edit_action:
                 self.edit_favorites()
             return
@@ -10647,7 +10686,10 @@ class BrowserWindow(QMainWindow):
         move_down_action.setEnabled(
             0 <= index.row() < self.folder_bookmark_model.rowCount() - 1
         )
-        selected = menu.exec(self.favorite_view.viewport().mapToGlobal(position))
+        try:
+            selected = menu.exec(self.favorite_view.viewport().mapToGlobal(position))
+        finally:
+            menu.deleteLater()
         if selected == edit_action:
             self.edit_favorites()
         elif selected == open_action:
@@ -10697,7 +10739,10 @@ class BrowserWindow(QMainWindow):
         )
         copy_here_action.setEnabled(index.isValid() and has_selection and not busy)
         move_here_action.setEnabled(index.isValid() and has_selection and not busy)
-        selected = menu.exec(self.folder_tree.viewport().mapToGlobal(position))
+        try:
+            selected = menu.exec(self.folder_tree.viewport().mapToGlobal(position))
+        finally:
+            menu.deleteLater()
         if selected == full_tree_action:
             self.folder_tree_sync.show_full_tree()
         elif selected == copy_here_action:
@@ -10727,7 +10772,10 @@ class BrowserWindow(QMainWindow):
         menu.addSeparator()
         remove_action = menu.addAction(tr('この履歴を削除'))
         clear_action = menu.addAction(tr('閲覧履歴をすべて消去...'))
-        selected = menu.exec(self.history_view.viewport().mapToGlobal(position))
+        try:
+            selected = menu.exec(self.history_view.viewport().mapToGlobal(position))
+        finally:
+            menu.deleteLater()
         if selected == open_action:
             self.open_history(index)
         elif selected == new_action:

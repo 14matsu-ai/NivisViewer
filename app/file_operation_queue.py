@@ -11,6 +11,7 @@ from enum import StrEnum
 from queue import Empty, SimpleQueue
 from threading import Event, Lock, Thread
 from time import monotonic
+from types import MappingProxyType
 
 from PySide6.QtCore import (
     QEventLoop,
@@ -36,6 +37,8 @@ from .file_operation_service import (
     FileOperationRequest,
     FileOperationResult,
     FileOperationService,
+    TransferDecision,
+    transfer_key,
 )
 
 
@@ -296,25 +299,20 @@ class FileOperationQueue(QObject):
         if apply_to_same_kind:
             for conflict in plan.conflicts:
                 resolution = kind_defaults.get(conflict.kind)
-                if resolution in conflict.allowed_resolutions:
+                if conflict.conflict_id not in resolutions and resolution in conflict.allowed_resolutions:
                     normalized[conflict.conflict_id] = resolution
         if any(value is ConflictResolution.CANCEL for value in normalized.values()):
             self.cancel(operation_id)
             return True
-        destination_resolutions = tuple(
-            (conflict.destination_path, normalized[conflict.conflict_id].value)
-            for conflict in plan.conflicts
-            if conflict.destination_path
-        )
-        collision_values = set(normalized.values())
-        if collision_values == {ConflictResolution.KEEP_BOTH}:
-            policy = "keep_both"
-        elif collision_values == {ConflictResolution.REPLACE}:
-            policy = "replace"
-        elif collision_values == {ConflictResolution.MERGE}:
-            policy = "merge"
-        else:
-            policy = "skip"
+        decisions = {}
+        for conflict in plan.conflicts:
+            if not conflict.source_path or not conflict.destination_path:
+                continue
+            choice = normalized[conflict.conflict_id]
+            key = transfer_key(conflict.source_path, conflict.destination_path)
+            decisions[key] = TransferDecision(
+                choice.value, conflict.replacement if choice is ConflictResolution.REPLACE else None,
+            )
         from .file_operation_service import FileCollisionPolicy
 
         with self._lock:
@@ -322,8 +320,8 @@ class FileOperationQueue(QObject):
                 return False
             entry.request = replace(
                 entry.request,
-                collision_policy=FileCollisionPolicy(policy),
-                collision_resolutions=destination_resolutions,
+                collision_policy=FileCollisionPolicy.SKIP,
+                decisions=MappingProxyType(decisions),
                 planned_total_bytes=plan.total_bytes,
                 planned_item_bytes=tuple(
                     (item.source_path, item.size_bytes) for item in plan.items
@@ -495,12 +493,16 @@ class FileOperationQueue(QObject):
                     plan, state=FileOperationState.CANCELLED, conflicts=(), errors=(),
                 )
             entry.plan = plan
+            if request.operation is FileOperationKind.COPY:
+                entry.request = replace(entry.request, planned_destination=plan.destination_identity,
+                                        decisions=MappingProxyType({}))
             if request.operation is FileOperationKind.MOVE:
                 identities = {item.source_path: item.source_identity for item in plan.items}
                 entry.request = replace(
                     entry.request,
                     planned_sources=tuple((path, identities.get(path)) for path in plan.source_paths),
                     planned_destination=plan.destination_identity,
+                    decisions=MappingProxyType({}),
                 )
             if plan.state is FileOperationState.CANCELLED:
                 entry.state = FileOperationState.CANCELLED

@@ -5358,6 +5358,8 @@ class SettingsDialog(QDialog):
         self._pending_winrar_path = None
         self._accept_after_winrar_probe = False
         if pending is not None:
+            if pending != self.winrar_path_edit.text().strip().strip('"'):
+                return
             if not info.available:
                 return
             installation_path = str(
@@ -5445,6 +5447,8 @@ class SettingsDialog(QDialog):
         self._pending_explicit_path = None
         self._accept_after_probe = False
         if pending is not None:
+            if pending != self.seven_zip_path_edit.text().strip().strip('"'):
+                return
             if not info.available:
                 return
             changed = self.config.apply(
@@ -5455,7 +5459,7 @@ class SettingsDialog(QDialog):
             if changed:
                 self.settings_applied.emit(changed)
         if close_after and (pending is None or info.available):
-            self._complete_accept()
+            self.accept()
 
     def request_cache_clear(self, *, confirm: bool = True) -> None:
         if confirm:

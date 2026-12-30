@@ -280,6 +280,9 @@ class ViewerWindow(QMainWindow):
         self.config = config_manager
         self.settings = self.config.data
         self.metadata_store = metadata_store
+        self._history_suppressed = False
+        if hasattr(metadata_store, "history_removed"):
+            metadata_store.history_removed.connect(self._on_history_removed)
         self._owns_file_operation_coordinator = file_operation_coordinator is None
         self.file_operation_coordinator = (
             file_operation_coordinator or FileOperationCoordinator(metadata_store)
@@ -2657,6 +2660,7 @@ class ViewerWindow(QMainWindow):
             self.book_session.source,
             (ZipImageSource, FolderImageSource, SevenZipImageSource),
         ) and self.book_session.viewer_runtime is not None
+        self._history_suppressed = False
         if raster_fast_path:
             self._pending_book_open_projection = (
                 int(opened.generation),
@@ -2787,6 +2791,12 @@ class ViewerWindow(QMainWindow):
             return None
         return min(page_index, self.model.total_pages - 1)
 
+    def _on_history_removed(self, normalized) -> None:
+        displayed = self.presentation_state.displayed
+        key = self._metadata_book_path or (displayed.token.book.book_key if displayed else None)
+        if normalized is None or (key and self.metadata_store.normalize_path(key) == normalized):
+            self._history_suppressed = True
+
     def _save_current_reading_position(
         self,
         *,
@@ -2800,7 +2810,7 @@ class ViewerWindow(QMainWindow):
             displayed.token.book.book_key,
             progress.page_index,
         )
-        if self.metadata_store is not None:
+        if self.metadata_store is not None and not self._history_suppressed:
             # Multiple Viewer windows share one debounced metadata queue.  A
             # later commit from another window may have replaced this book's
             # pending value, so close must re-stage its own atomically
@@ -2835,7 +2845,7 @@ class ViewerWindow(QMainWindow):
             or source_identity != id(source)
         ):
             return
-        if self.metadata_store is not None:
+        if self.metadata_store is not None and not self._history_suppressed:
             self.metadata_store.record_book_opened(
                 metadata_path,
                 item_type=item_type,
@@ -2877,7 +2887,7 @@ class ViewerWindow(QMainWindow):
             return
         book_key = displayed.token.book.book_key
         self._store_reading_position(book_key, progress.page_index)
-        if self.metadata_store is None:
+        if self.metadata_store is None or self._history_suppressed:
             return
         self.metadata_store.update_reading_progress(
             book_key,
@@ -3049,6 +3059,8 @@ class ViewerWindow(QMainWindow):
         page = next((page for page in displayed.unit.pages if page.index == index), None)
         if page is None:
             return
+        self._pending_export = None
+        self._external_open_path = None
         old = getattr(self, '_external_open_worker', None)
         if old is not None:
             old.cancelled.set()
@@ -3075,22 +3087,26 @@ class ViewerWindow(QMainWindow):
                     and identity[:2] == (self.book_session.generation, id(self.book_session.source))
                     and any(page.image_id == identity[2] for page in displayed.unit.pages))
 
-    def _external_image_prepared(self, identity, path, error) -> None:
+    def _external_image_prepared(self, identity, export, error) -> None:
         if not self._external_open_is_current(identity):
             return
-        if error or path is None:
+        if error or export is None:
             self._set_status_override(error or tr('アプリ選択画面を開けませんでした'), 3000)
             return
-        self._external_open_path = path
-        self._request_path_probe(path, 'open_with')
+        self._external_open_path = export.path
+        self._request_path_probe(export.path, 'open_with')
+        if self._pending_path_probe is not None:
+            self._pending_export = export
 
-    def _open_with_after_probe(self, path: str) -> None:
+    def _open_with_after_probe(self, path: str, export=None) -> None:
         identity = getattr(self, '_external_open_identity', None)
         if (identity is None or not self._external_open_is_current(identity)
                 or path != getattr(self, '_external_open_path', None)):
             return
         from .system_file_opener import SystemFileOpener
         result = SystemFileOpener().open_with_default_application(path, parent_hwnd=int(self.winId()))
+        if result.success and export is not None:
+            export.handed_off()
         if not result.success:
             self._set_status_override(result.error_message or tr(' 関連付けアプリで開けませんでした').strip(), 3000)
 
@@ -3159,6 +3175,8 @@ class ViewerWindow(QMainWindow):
         self._auxiliary_image_pool.start(worker)
 
     def _cancel_auxiliary_image_workers(self) -> None:
+        self._pending_export = None
+        self._external_open_identity = None
         # Superseded requests are cancelled when replaced. These are the two
         # latest owners; the dedicated pool retains every native runnable.
         for name in ('_external_open_worker', '_clipboard_image_worker'):
@@ -3259,6 +3277,7 @@ class ViewerWindow(QMainWindow):
     def _request_path_probe(self, path: str, purpose: str) -> None:
         self._path_probe_generation += 1
         generation = self._path_probe_generation
+        self._pending_export = None
         self._pending_path_probe = None
         request_id = self.path_availability_service.request_probe(
             path,
@@ -3281,6 +3300,8 @@ class ViewerWindow(QMainWindow):
             or pending[1] != self._path_probe_generation
         ):
             return
+        export = getattr(self, "_pending_export", None)
+        self._pending_export = None
         _request_id, _generation, purpose, path = pending
         self._pending_path_probe = None
         if result.state is PathAvailability.AVAILABLE:
@@ -3289,7 +3310,7 @@ class ViewerWindow(QMainWindow):
             if purpose == "recent_book_open":
                 self._request_open_path(path)
             elif purpose == "open_with":
-                self._open_with_after_probe(path)
+                self._open_with_after_probe(path, export)
             else:
                 QDesktopServices.openUrl(QUrl.fromLocalFile(path))
             return
@@ -6967,7 +6988,10 @@ class ViewerWindow(QMainWindow):
         menu.addSeparator()
         fullscreen_action = menu.addAction(tr('全画面切替'))
 
-        selected = menu.exec(self.viewer.mapToGlobal(position))
+        try:
+            selected = menu.exec(self.viewer.mapToGlobal(position))
+        finally:
+            menu.deleteLater()
         if selected == back_history_action:
             self.go_back_in_page_history()
         elif selected == forward_history_action:

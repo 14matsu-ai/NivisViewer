@@ -1,12 +1,36 @@
 """Prepare one archive image for an external application off the GUI thread."""
 from pathlib import Path
+import os
 import tempfile
 from threading import Event
+from weakref import finalize
 
 from PySide6.QtCore import QObject, QRunnable, Signal
 
+from .file_operation_identity import FileIdentity
 from .image_source import create_image_source, ZipImageSource, SevenZipImageSource
 from .raster_execution_budget import source_request_scope
+
+
+class PendingExport:
+    """Own only this newly created file until the external opener accepts it."""
+
+    def __init__(self, path, stream):
+        self.path = str(path)
+        identity = FileIdentity.from_stat(os.fstat(stream.fileno()))
+        self.cleanup = finalize(self, self._discard, path, identity)
+
+    @staticmethod
+    def _discard(path, identity):
+        try:
+            if identity.same_object_at(path):
+                path.unlink()
+            path.parent.rmdir()
+        except OSError:
+            pass
+
+    def handed_off(self):
+        self.cleanup.detach()
 
 
 class _Signals(QObject):
@@ -26,7 +50,8 @@ class ArchiveImageExport(QRunnable):
 
     def run(self):
         source = None
-        target = None
+        directory = None
+        export = None
         error = None
         try:
             if self.cancelled.is_set():
@@ -48,11 +73,9 @@ class ArchiveImageExport(QRunnable):
             # Preserve the original format, but never use archive paths for output.
             suffix = Path(self.image_id).suffix.lower()
             target = directory / ("image" + suffix)
-            target.write_bytes(payload)
-            if self.cancelled.is_set():
-                target.unlink(missing_ok=True)
-                directory.rmdir()
-                target = None
+            with target.open("xb") as stream:
+                export = PendingExport(target, stream)
+                stream.write(payload)
         except Exception as exc:
             error = str(exc)
         finally:
@@ -61,4 +84,13 @@ class ArchiveImageExport(QRunnable):
                     source.close()
                 except Exception as exc:
                     error = error or str(exc)
-            self.signals.finished.emit(self.identity, str(target) if target else None, error)
+            if error or self.cancelled.is_set():
+                if export is not None:
+                    export.cleanup()
+                    export = None
+                elif directory is not None:
+                    try:
+                        directory.rmdir()
+                    except OSError:
+                        pass
+            self.signals.finished.emit(self.identity, export, error)

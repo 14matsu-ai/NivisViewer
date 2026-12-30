@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from .file_operation_undo import FileUndoEntry, make_undo_entries, run_undo
+from .file_operation_undo import UndoStamp, publication_stamp, FileUndoEntry, make_undo_entries, run_undo
 
 from .i18n import tr
 
@@ -14,15 +14,15 @@ import time
 import uuid
 import zipfile
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from threading import Event
-from typing import Callable, Iterable
+from threading import Event, local
+from typing import Callable, Iterable, Mapping
 
-from .chunked_file_copier import ChunkedFileCopier, CopyCancelled
+from .chunked_file_copier import ChunkedFileCopier, CopyCancelled, output_stamp, tracked_output
 from .file_operation_sources import SourcePreparationCancelled, prepare_source_paths
-from .file_operation_identity import FileIdentity
+from .file_operation_identity import FileIdentity, ReplacementApproval
 from .file_operation_artifact import (
     ArtifactCleanupResult,
     FileOperationArtifactPolicy,
@@ -101,6 +101,17 @@ class FileOperationLifecycleState(str, Enum):
 
 
 @dataclass(frozen=True)
+class TransferDecision:
+    choice: str
+    approval: ReplacementApproval | None = None
+
+
+def transfer_key(source: str, destination: str) -> tuple[str, str]:
+    # Plan and execution paths are absolute. Preserve distinct source rows.
+    return os.path.normcase(os.path.normpath(source)), os.path.normcase(os.path.normpath(destination))
+
+
+@dataclass(frozen=True)
 class FileOperationRequest:
     request_id: int
     operation: FileOperationKind
@@ -117,6 +128,9 @@ class FileOperationRequest:
     # For recycle, these are the identities captured before confirmation.
     planned_sources: tuple[tuple[str, FileIdentity | None], ...] | None = None
     planned_destination: FileIdentity | None = None
+    # None is the explicit service API. Queued transfers always have a closed list.
+    decisions: Mapping[tuple[str, str], TransferDecision] | None = None
+    return_parent: UndoStamp | None = None
 
     @property
     def has_confirmed_recycle_sources(self) -> bool:
@@ -156,6 +170,9 @@ class FileOperationItemResult:
     artifact_paths: tuple[str, ...] = ()
     cleanup_errors: tuple[str, ...] = ()
     source_is_directory: bool | None = None
+
+    original_parent: UndoStamp | None = field(default=None, compare=False, repr=False)
+    published_stamp: UndoStamp | None = field(default=None, compare=False, repr=False)
 
     def leaf_results(self) -> tuple[FileOperationItemResult, ...]:
         if not self.child_results:
@@ -299,11 +316,68 @@ class _SourceReceiptEntry:
     ctime_ns: int
 
 
+class _DestinationChanged(OSError):
+    def __init__(self):
+        super().__init__(errno.EBUSY, tr('コピー先の同一性を確認できないため、処理を中止しました'))
+
+
+@dataclass(frozen=True)
+class _PublishedCopy:
+    destination: str
+    stamps: dict[str, UndoStamp]
+
+    def verify_staging_root(self, staging: str) -> None:
+        if not self.stamps or self.stamps.get("") != publication_stamp(staging):
+            raise _DestinationChanged
+
+    def verify(self, relative: str) -> None:
+        path = os.path.join(self.destination, relative) if relative else self.destination
+        expected = self.stamps.get(relative)
+        if expected is None or publication_stamp(path) != expected:
+            raise _DestinationChanged
+
+    def verify_names(self, root: str) -> None:
+        if self.stamps[""].kind != stat.S_IFDIR:
+            return
+        children = {}
+        for relative, stamp in self.stamps.items():
+            if stamp.kind == stat.S_IFDIR:
+                children[relative] = set()
+            if relative:
+                parent, name = os.path.split(relative)
+                children[parent].add(name)
+        for relative, names in children.items():
+            directory = os.path.join(root, relative) if relative else root
+            # Published directories were checked by verify_all. During
+            # staging only the root has been checked so far.
+            if relative and root != self.destination and publication_stamp(directory) != self.stamps[relative]:
+                raise _DestinationChanged
+            try:
+                actual = os.listdir(directory)
+            except OSError as exc:
+                raise _DestinationChanged from exc
+            if set(actual) != names:
+                raise _DestinationChanged
+
+    def verify_all(self) -> None:
+        for relative in self.stamps:
+            self.verify(relative)
+        self.verify_names(self.destination)
+
+
+@dataclass(frozen=True)
+class _MoveReceipt:
+    source: tuple[_SourceReceiptEntry, ...]
+    published: _PublishedCopy
+
+
 class FileOperationService:
     def __init__(self, recycle_bin: RecycleBinAdapter | None = None, *, shell_move=None) -> None:
         self.recycle_bin = recycle_bin or WindowsRecycleBin()
         self.shell_move = shell_move
         self.file_copier = ChunkedFileCopier()
+        # Remember the staged object, not a later occupant of its public path.
+        self._publication = local()
         self._byte_progress: Callable[[int], None] | None = None
 
     def _execute_request(
@@ -336,7 +410,7 @@ class FileOperationService:
             and request.planned_sources is not None
             and request.planned_destination is not None
             and request.collision_policy is FileCollisionPolicy.SKIP
-            and not request.collision_resolutions
+            and not request.decisions and not request.collision_resolutions
             and all(identity is None or identity.is_normal for _, identity in request.planned_sources)
         ):
             return self._execute_shell_move(request, cancel_event, progress)
@@ -412,20 +486,7 @@ class FileOperationService:
                 )
                 for item in results
             )
-            replaced_destinations = {
-                self._path_key(path)
-                for path, resolution in request.collision_resolutions
-                if resolution == FileCollisionPolicy.REPLACE.value
-            }
-            replaced_count = sum(
-                bool(
-                    item.success
-                    and item.destination_path
-                    and self._path_key(item.destination_path)
-                    in replaced_destinations
-                )
-                for item in results
-            )
+            replaced_count = sum(item.success and item.replaced_existing for item in results)
             progress(
                 FileOperationProgress(
                     request.request_id,
@@ -452,7 +513,9 @@ class FileOperationService:
             )
             last_emit = now
 
+        parents = {}
         for index, source in enumerate(sources):
+            original_parent = None
             if cancel_event.is_set():
                 was_cancelled = True
                 break
@@ -468,6 +531,14 @@ class FileOperationService:
                     and request.operation in {FileOperationKind.COPY, FileOperationKind.MOVE}
                     else None
                 )
+                self._publication.stamp = None
+                self._publication.source = planned_sources.get(source)
+                self._publication.return_parent = request.return_parent
+                if request.operation in (FileOperationKind.MOVE, FileOperationKind.RENAME):
+                    parent = os.path.dirname(source)
+                    if parent not in parents:
+                        parents[parent] = publication_stamp(parent)
+                    original_parent = parents[parent]
                 self._byte_progress = lambda delta, source=source, destination=destination, index=index, item_start_bytes=item_start_bytes, item_total_bytes=item_total_bytes: emit_byte_progress(
                     delta,
                     source,
@@ -476,7 +547,7 @@ class FileOperationService:
                     item_start_bytes=item_start_bytes,
                     item_total_bytes=item_total_bytes,
                 )
-                if request.operation is FileOperationKind.MOVE and request.planned_sources is not None:
+                if request.operation in (FileOperationKind.MOVE, FileOperationKind.RENAME) and request.planned_sources is not None:
                     identity = planned_sources.get(source)
                     if identity is None or not identity.still_at(source):
                         item = self._source_changed(source, request.operation)
@@ -502,6 +573,8 @@ class FileOperationService:
                 )
             item = replace(
                 item,
+                original_parent=original_parent,
+                published_stamp=self._publication.stamp if item.success else None,
                 copied_bytes=max(0, bytes_completed - item_start_bytes),
                 expected_bytes=item_total_bytes,
             )
@@ -597,6 +670,7 @@ class FileOperationService:
         destination = self._absolute(request.destination_directory)
         assert sources is not None and request.planned_destination is not None
         by_path = dict(sources)
+        parents = {p: publication_stamp(p) for p in {os.path.dirname(path) for path in by_path}}
         sizes = dict(request.planned_item_bytes)
         results = {}
         copied = failed = 0
@@ -607,6 +681,12 @@ class FileOperationService:
                 return
             identity = by_path[source]
             if outcome.destination is not None and identity is not None:
+                stamp = publication_stamp(outcome.destination)
+                # Shell gives us a path only. Across volumes the source file ID
+                # cannot prove which object was published before this callback.
+                if stamp and (identity.device != request.planned_destination.device
+                              or (stamp.device, stamp.inode) != (identity.device, identity.inode)):
+                    stamp = None
                 item = self._move_postcondition(source, outcome.destination, source_is_directory=identity.is_directory)
                 if outcome.error is not None:
                     # The Shell may report a new item after a failed cross-volume
@@ -618,7 +698,8 @@ class FileOperationService:
                                           else FileOperationItemState.FAILED),
                                    lifecycle_state=FileOperationLifecycleState.FAILED)
                 size = sizes.get(source, 0) if item.success else 0
-                item = replace(item, source_is_directory=identity.is_directory,
+                item = replace(item, original_parent=parents[os.path.dirname(source)],
+                               published_stamp=stamp, source_is_directory=identity.is_directory,
                                copied_bytes=size, expected_bytes=sizes.get(source))
                 copied += size
             elif outcome.error == 'source_changed':
@@ -825,8 +906,8 @@ class FileOperationService:
         if (
             same_key
             and request is not None
-            and request.collision_resolutions
-            and self._collision_resolution(request, destination)
+            and (request.decisions or request.collision_resolutions)
+            and self._collision_resolution(request, source, destination)
             == FileCollisionPolicy.SKIP.value
         ):
             return self._failure(
@@ -842,6 +923,12 @@ class FileOperationService:
                 FileOperationErrorCode.COLLISION,
                 tr('同じ名前の項目が存在します'),
             )
+        if request and request.planned_sources:
+            approved = dict(request.planned_sources).get(source)
+            if approved is None or not approved.still_at(source):
+                return self._source_changed(source, request.operation)
+        self._publication.stamp = publication_stamp(source)
+        self._check_return_parent(destination)
         try:
             if same_key:
                 temporary = FileOperationArtifactPolicy.create_staging_path(
@@ -851,9 +938,12 @@ class FileOperationService:
                 )
                 os.rename(source, temporary)
                 try:
+                    if not self._publication.stamp or publication_stamp(temporary) != self._publication.stamp:
+                        raise _DestinationChanged
                     os.rename(temporary, destination)
                 except BaseException:
-                    os.rename(temporary, source)
+                    if self._publication.stamp and publication_stamp(temporary) == self._publication.stamp:
+                        os.rename(temporary, source)
                     raise
             else:
                 os.rename(source, destination)
@@ -920,7 +1010,9 @@ class FileOperationService:
             if request.destination_directory
             else ""
         )
-        if not destination_root or not os.path.isdir(destination_root):
+        if (not destination_root or not os.path.isdir(destination_root)
+                or (request.planned_destination is not None
+                    and not request.planned_destination.same_object_at(destination_root))):
             return self._failure(
                 source,
                 destination_root or None,
@@ -929,7 +1021,7 @@ class FileOperationService:
             )
         destination = os.path.join(destination_root, os.path.basename(source))
         if self._path_key(source) == self._path_key(destination):
-            resolution = self._collision_resolution(request, destination)
+            resolution = self._collision_resolution(request, source, destination)
             if (
                 request.operation is FileOperationKind.COPY
                 and resolution
@@ -965,8 +1057,12 @@ class FileOperationService:
                 FileOperationErrorCode.DESCENDANT_DESTINATION,
                 tr('フォルダ自身の子階層へコピー／移動できません'),
             )
-        if self._name_exists(destination):
-            resolution = self._collision_resolution(request, destination)
+        exists = self._name_exists(destination)
+        if not exists and self._decision_requires_existing_target(request, source, destination):
+            return self._failure(source, destination, FileOperationErrorCode.COLLISION,
+                                 tr('同名項目があるためスキップしました'))
+        if exists:
+            resolution = self._collision_resolution(request, source, destination)
             if resolution in {
                 FileCollisionPolicy.RENAME.value,
                 FileCollisionPolicy.KEEP_BOTH.value,
@@ -1005,6 +1101,10 @@ class FileOperationService:
             if request.operation is FileOperationKind.COPY:
                 self._copy_atomic(source, destination, cancelled)
             else:
+                if request.planned_sources:
+                    approved = self._publication.source
+                    if approved is None or not approved.still_at(source):
+                        return self._source_changed(source, request.operation)
                 self._move_safe(source, destination, cancelled)
         except _OperationCancelled:
             raise
@@ -1044,11 +1144,19 @@ class FileOperationService:
         cancelled: Event,
     ) -> FileOperationItemResult:
         destination_existed_before = os.path.lexists(destination)
+        options = {}
+        if request.decisions is not None:
+            decision = request.decisions.get(transfer_key(source, destination))
+            approval = decision.approval if decision else None
+            if approval is None or not approval.matches(source, destination) or os.path.isdir(source):
+                return self._failure(source, destination, FileOperationErrorCode.COLLISION,
+                                     tr('同名項目があるためスキップしました'))
+            options["approval"] = approval
         try:
             if request.operation is FileOperationKind.COPY:
-                self._copy_atomic_replace(source, destination, cancelled)
+                self._copy_atomic_replace(source, destination, cancelled, **options)
             else:
-                self._move_replace(source, destination, cancelled)
+                self._move_replace(source, destination, cancelled, **options)
         except _OperationCancelled:
             raise
         except _SourceDeleteFailed as exc:
@@ -1060,6 +1168,9 @@ class FileOperationService:
                 replaced_existing=True,
                 destination_existed_before=destination_existed_before,
             )
+        except FileExistsError:
+            return self._failure(source, destination, FileOperationErrorCode.COLLISION,
+                                 tr('同名項目があるためスキップしました'))
         except BaseException as exc:
             failed = self._exception_failure(
                 source,
@@ -1216,6 +1327,7 @@ class FileOperationService:
                         destination,
                         True,
                         operation=request.operation,
+                        published_stamp=publication_stamp(destination),
                         destination_exists_after=True,
                         destination_published=True,
                         published_destination_paths=(destination,),
@@ -1247,7 +1359,11 @@ class FileOperationService:
     ) -> FileOperationResult:
         destination: str | None = None
         temporary: str | None = None
-        owns_temporary = False
+        zip_stamps = {}
+        parent_stamp = None
+
+        def record_zip(identity: FileIdentity) -> None:
+            zip_stamps[""] = output_stamp(identity)
         published = False
         copied_bytes = 0
         last_progress = 0.0
@@ -1316,8 +1432,8 @@ class FileOperationService:
             ):
                 raise ValueError(tr('現在のフォルダ内の項目を選択してください'))
             temporary = FileOperationArtifactPolicy.create_staging_path(destination)
-            with open(temporary, "xb") as output:
-                owns_temporary = True
+            parent_stamp = FileOperationArtifactPolicy.parent_stamp(temporary)
+            with tracked_output(temporary, record_zip) as output:
                 with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
                     for source in sources:
                         write_entry(archive, source, os.path.basename(source))
@@ -1336,6 +1452,10 @@ class FileOperationService:
                 if self._name_exists(destination):
                     continue
                 try:
+                    stamp = zip_stamps[""]
+                    if (stamp != publication_stamp(temporary)
+                            or not parent_stamp.same_directory(publication_stamp(parent))):
+                        raise _DestinationChanged
                     if os.name == "nt":
                         os.rename(temporary, destination)  # Windows: never replaces.
                     else:
@@ -1345,10 +1465,12 @@ class FileOperationService:
                     # Another operation may publish after the name check.
                     continue
             published = True
+            if publication_stamp(destination) != stamp:
+                raise _DestinationChanged
             item = FileOperationItemResult(
                 None, destination, True, operation=request.operation,
                 destination_exists_after=True, destination_published=True,
-                copied_bytes=copied_bytes, published_destination_paths=(destination,),
+                published_stamp=stamp, copied_bytes=copied_bytes, published_destination_paths=(destination,),
             )
         except (_OperationCancelled, SourcePreparationCancelled):
             item = self._failure(
@@ -1368,8 +1490,8 @@ class FileOperationService:
         except BaseException as exc:
             item = self._exception_failure(None, destination, exc, operation=request.operation)
         finally:
-            if owns_temporary and temporary is not None:
-                cleanup = FileOperationArtifactPolicy.cleanup_staging_path(temporary)
+            if temporary and parent_stamp and not (published and os.name == "nt"):
+                cleanup = FileOperationArtifactPolicy.cleanup_owned(temporary, zip_stamps, parent_stamp)
                 if not cleanup.removed:
                     item = replace(
                         item, success=False,
@@ -1396,31 +1518,37 @@ class FileOperationService:
 
     def _copy_atomic(
         self, source: str, destination: str, cancelled: Event,
-        *, replace_existing: bool = False,
-    ) -> bool:
+        *, replace_existing: bool = False, approval: ReplacementApproval | None = None,
+    ) -> _PublishedCopy:
         temporary = FileOperationArtifactPolicy.create_staging_path(
             destination,
             uuid.uuid4().hex,
             uuid.uuid4().hex,
         )
+        parent = FileOperationArtifactPolicy.parent_stamp(temporary)
+        stamps: dict[str, UndoStamp] = {}
         published = False
         stage = "copy"
         try:
-            if os.path.isdir(source):
-                self._copy_directory(source, temporary, cancelled)
+            if approval is None and os.path.isdir(source):
+                self._copy_directory(source, temporary, cancelled, stamps)
             else:
-                self.file_copier.copy_to_staging(
-                    source,
-                    temporary,
-                    cancelled=cancelled,
-                    progress=self._byte_progress,
-                )
+                self._stage_file(source, temporary, cancelled, stamps, "", approval=approval)
             if cancelled.is_set():
                 raise _OperationCancelled
-            if not os.path.lexists(temporary):
-                raise OSError(tr('stagingの完成を確認できません'))
             stage = "publish"
+            publication = _PublishedCopy(destination, stamps)
+            publication.verify_staging_root(temporary)
+            publication.verify_names(temporary)
+            if not parent.same_directory(FileOperationArtifactPolicy.parent_stamp(temporary)):
+                raise _DestinationChanged
+            self._check_return_parent(destination)
+            if cancelled.is_set():
+                raise _OperationCancelled
+            self._publication.stamp = publication.stamps[""]
             if replace_existing:
+                if approval is not None and not approval.matches(source, destination):
+                    raise FileExistsError(destination)
                 os.replace(temporary, destination)
             else:
                 # Windows rename is atomically non-replacing, for files and
@@ -1431,14 +1559,12 @@ class FileOperationService:
                     raise _PublicationCollision(*exc.args) from exc
             published = True
             stage = "verify_publish"
-            if (
-                not os.path.lexists(destination)
-                or os.path.lexists(temporary)
-            ):
+            publication.verify_all()
+            if os.path.lexists(temporary):
                 raise OSError(tr('publish後の事後条件を満たしていません'))
-            return True
-        except CopyCancelled as exc:
-            cleanup = FileOperationArtifactPolicy.cleanup_staging_path(temporary)
+            return publication
+        except (CopyCancelled, _OperationCancelled) as exc:
+            cleanup = FileOperationArtifactPolicy.cleanup_owned(temporary, stamps, parent)
             if not cleanup.removed:
                 raise _ArtifactOperationError(
                     tr('キャンセル後にstagingを回収できません'),
@@ -1447,19 +1573,12 @@ class FileOperationService:
                     published=published,
                 ) from exc
             raise _OperationCancelled from exc
-        except _OperationCancelled as exc:
-            cleanup = FileOperationArtifactPolicy.cleanup_staging_path(temporary)
-            if not cleanup.removed:
-                raise _ArtifactOperationError(
-                    tr('キャンセル後にstagingを回収できません'),
-                    artifact_path=temporary,
-                    cleanup=cleanup,
-                    published=published,
-                ) from exc
-            raise
         except BaseException as exc:
             self._log_io_failure(stage, exc)
-            cleanup = FileOperationArtifactPolicy.cleanup_staging_path(temporary)
+            if published:
+                # Neither name is ours to delete after a successful rename.
+                raise
+            cleanup = FileOperationArtifactPolicy.cleanup_owned(temporary, stamps, parent)
             if not cleanup.removed:
                 raise _ArtifactOperationError(
                     tr('publishに失敗し、stagingも回収できません: {p0}', p0=exc),
@@ -1474,10 +1593,10 @@ class FileOperationService:
         source: str,
         destination: str,
         cancelled: Event,
-    ) -> None:
-        if not os.path.isdir(source):
-            self._copy_atomic(source, destination, cancelled, replace_existing=True)
-            return
+        *, approval: ReplacementApproval | None = None,
+    ) -> _PublishedCopy:
+        if approval is not None or not os.path.isdir(source):
+            return self._copy_atomic(source, destination, cancelled, replace_existing=True, approval=approval)
         temporary = FileOperationArtifactPolicy.create_staging_path(
             destination,
             uuid.uuid4().hex,
@@ -1488,23 +1607,67 @@ class FileOperationService:
             uuid.uuid4().hex,
             uuid.uuid4().hex,
         )
+        parent = FileOperationArtifactPolicy.parent_stamp(temporary)
+        stamps: dict[str, UndoStamp] = {}
         published = False
         rollback_error: OSError | None = None
+        retired = False
+        # Only the direct service API permits whole-tree replacement.
+        # Snapshot the old tree before copying, never infer ownership from
+        # whatever happens to be at the backup name after the rename.
+        previous = {
+            entry.relative_path: UndoStamp(entry.device, entry.inode,
+                stat.S_IFDIR if entry.kind == "directory" else stat.S_IFREG,
+                entry.size, entry.mtime_ns)
+            for entry in self._capture_source_receipt(destination)
+        }
+
+        def restore() -> None:
+            if not parent.same_directory(FileOperationArtifactPolicy.parent_stamp(backup)):
+                raise _DestinationChanged
+            _PublishedCopy(backup, previous).verify_all()
+            if os.path.lexists(destination):
+                raise FileExistsError(destination)
+            os.rename(backup, destination)
+
         try:
-            self._copy_directory(source, temporary, cancelled)
+            self._copy_directory(source, temporary, cancelled, stamps)
             if cancelled.is_set():
                 raise _OperationCancelled
-            os.replace(destination, backup)
+            publication = _PublishedCopy(destination, stamps)
+            publication.verify_staging_root(temporary)
+            publication.verify_names(temporary)
+            if not parent.same_directory(FileOperationArtifactPolicy.parent_stamp(temporary)):
+                raise _DestinationChanged
+            self._check_return_parent(destination)
+            if cancelled.is_set():
+                raise _OperationCancelled
+            self._publication.stamp = publication.stamps[""]
+            _PublishedCopy(destination, previous).verify_all()
+            # All three names must be vacant on arrival (Windows rename).
+            os.rename(destination, backup)
+            retired = True
             try:
-                os.replace(temporary, destination)
+                _PublishedCopy(backup, previous).verify_all()
+                if cancelled.is_set():
+                    raise _OperationCancelled
+                os.rename(temporary, destination)
                 published = True
             except BaseException:
                 try:
-                    os.replace(backup, destination)
+                    restore()
+                    retired = False
                 except OSError as exc:
                     rollback_error = exc
                 raise
-            cleanup = FileOperationArtifactPolicy.cleanup_staging_path(backup)
+            try:
+                publication.verify_all()
+            except _DestinationChanged as exc:
+                # Keep the previous tree recoverable. Never restore over a competitor.
+                raise _ArtifactOperationError(
+                    str(exc), artifact_path=backup, published=False,
+                ) from exc
+            cleanup = FileOperationArtifactPolicy.cleanup_owned(backup, previous, parent)
             if not cleanup.removed:
                 raise _ArtifactOperationError(
                     tr('置換後のbackup artifactを回収できません'),
@@ -1517,19 +1680,20 @@ class FileOperationService:
                 or os.path.lexists(temporary)
             ):
                 raise OSError(tr('置換publish後の事後条件を満たしていません'))
+            return publication
         except BaseException as exc:
+            if published:
+                raise
             temporary_cleanup = (
-                FileOperationArtifactPolicy.cleanup_staging_path(temporary)
+                FileOperationArtifactPolicy.cleanup_owned(temporary, stamps, parent)
             )
-            if os.path.lexists(backup) and not os.path.lexists(destination):
+            if retired and not os.path.lexists(destination):
                 try:
-                    os.replace(backup, destination)
+                    restore()
+                    retired = False
                 except OSError as retry_error:
                     rollback_error = retry_error
-            if (
-                os.path.lexists(backup)
-                and not os.path.lexists(destination)
-            ):
+            if retired:
                 rollback_message = (
                     tr('backup復元に失敗しました: {p0}', p0=rollback_error)
                     if rollback_error is not None
@@ -1563,35 +1727,68 @@ class FileOperationService:
                 ) from exc
             raise
 
-    def _copy_directory(self, source: str, destination: str, cancelled: Event) -> None:
-        if cancelled.is_set():
-            raise _OperationCancelled
-        os.mkdir(destination)
-        with os.scandir(source) as entries:
-            for entry in entries:
-                if cancelled.is_set():
-                    raise _OperationCancelled
-                child_source = entry.path
-                child_destination = os.path.join(destination, entry.name)
-                if self._is_reparse_path(child_source):
-                    raise OSError(
-                        errno.ELOOP,
-                        tr('再解析ポイントはコピーできません'),
-                        child_source,
-                    )
-                if entry.is_dir(follow_symlinks=False):
-                    self._copy_directory(child_source, child_destination, cancelled)
-                else:
-                    try:
-                        self.file_copier.copy_to_staging(
-                            child_source,
-                            child_destination,
-                            cancelled=cancelled,
-                            progress=self._byte_progress,
-                        )
-                    except CopyCancelled as exc:
-                        raise _OperationCancelled from exc
-        shutil.copystat(source, destination, follow_symlinks=False)
+    def _stage_file(
+        self, source: str, target: str, cancelled: Event,
+        stamps: dict[str, UndoStamp], relative: str, *,
+        source_size: int | None = None, source_mtime: int | None = None,
+        approval: ReplacementApproval | None = None,
+    ) -> None:
+        def record(identity: FileIdentity) -> None:
+            stamps[relative] = output_stamp(identity)
+
+        self.file_copier.copy_to_staging(
+            source, target, cancelled=cancelled, progress=self._byte_progress,
+            approved_source=approval.source if approval else None,
+            source_size=source_size, source_mtime=source_mtime, record_output=record,
+        )
+        # copystat changes mtime after closing the handle. Reuse the size
+        # verification to bind that timestamp to the actual output object.
+        written = stamps.get(relative)
+        finished = FileIdentity.from_stat(os.lstat(target))
+        if (not written or not finished.is_normal or finished.is_directory
+                or written.mtime_ns != finished.modified_ns
+                or (finished.device, finished.inode, finished.size)
+                != (written.device, written.inode, written.size)):
+            raise _DestinationChanged
+
+    def _copy_directory(
+        self, source: str, destination: str, cancelled: Event, stamps: dict[str, UndoStamp],
+    ) -> None:
+
+        def visit(folder: str, target: str, relative: str) -> None:
+            if cancelled.is_set():
+                raise _OperationCancelled
+            os.mkdir(target)
+            created = publication_stamp(target)
+            if not created or not created.device or created.kind != stat.S_IFDIR:
+                raise _DestinationChanged
+            stamps[relative] = created
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if cancelled.is_set():
+                        raise _OperationCancelled
+                    child = os.path.join(target, entry.name)
+                    key = os.path.join(relative, entry.name)
+                    info = os.lstat(entry.path)
+                    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                        raise OSError(errno.ELOOP, tr('再解析ポイントはコピーできません'), entry.path)
+                    if stat.S_ISDIR(info.st_mode):
+                        visit(entry.path, child, key)
+                    elif stat.S_ISREG(info.st_mode):
+                        self._stage_file(entry.path, child, cancelled, stamps, key,
+                                         source_size=info.st_size, source_mtime=info.st_mtime_ns)
+                    else:
+                        raise _DestinationChanged
+            shutil.copystat(folder, target, follow_symlinks=False)
+            finished = publication_stamp(target)
+            if not finished or (finished.device, finished.inode) != (created.device, created.inode):
+                raise _DestinationChanged
+            stamps[relative] = finished
+
+        try:
+            visit(source, destination, "")
+        except CopyCancelled as exc:
+            raise _OperationCancelled from exc
 
     def _copy_directory_merge(
         self,
@@ -1710,6 +1907,9 @@ class FileOperationService:
                 operation=request.operation,
             )
         if not os.path.lexists(child_destination):
+            if self._decision_requires_existing_target(request, child_source, child_destination):
+                return self._failure(child_source, child_destination, FileOperationErrorCode.COLLISION,
+                                     tr('同名項目があるためスキップしました'))
             try:
                 if move:
                     self._move_safe(child_source, child_destination, cancelled)
@@ -1731,7 +1931,7 @@ class FileOperationService:
                     str(exc),
                     operation=request.operation,
                 )
-        resolution = self._collision_resolution(request, child_destination)
+        resolution = self._collision_resolution(request, child_source, child_destination)
         if (
             is_directory
             and os.path.isdir(child_destination)
@@ -1918,7 +2118,7 @@ class FileOperationService:
             state=state,
             destination_exists_after=destination_exists,
             source_exists_after=source_exists,
-            destination_published=bool(published) or destination_exists,
+            destination_published=bool(published) or (complete and destination_exists),
             source_removed=not source_exists,
             residual_source_paths=residual,
             operation=operation,
@@ -1933,9 +2133,16 @@ class FileOperationService:
             partially_completed=partial,
         )
 
+    def _check_return_parent(self, destination: str) -> None:
+        expected = getattr(self._publication, "return_parent", None)
+        if expected and not expected.same_directory(publication_stamp(os.path.dirname(destination))):
+            raise _DestinationChanged
+
     def _move_safe(self, source: str, destination: str, cancelled: Event) -> None:
         if cancelled.is_set():
             raise _OperationCancelled
+        self._publication.stamp = publication_stamp(source)
+        self._check_return_parent(destination)
         try:
             os.rename(source, destination)
             if os.path.lexists(source) or not os.path.lexists(destination):
@@ -1959,13 +2166,11 @@ class FileOperationService:
         source_receipt = self._capture_source_receipt(source)
         published = self._copy_atomic(source, destination, cancelled)
         if cancelled.is_set():
-            if published is not True and os.path.lexists(destination):
-                # A copier that does not return the explicit postcondition
-                # receipt may have left an unpublished output. Roll back only
-                # that unverified legacy boundary; production publishes return
-                # True after final-exists/staging-missing checks.
-                self._remove_source(destination)
+            if not isinstance(published, _PublishedCopy):
+                # An unverified destination may have been reused. Never
+                # try to roll it back by path after publication.
                 raise _OperationCancelled
+            published.verify_all()
             raise _SourceDeleteFailed(
                 tr('移動先は完成しましたが、キャンセルにより元項目を残しました')
             )
@@ -1976,7 +2181,9 @@ class FileOperationService:
                     source,
                     destination,
                 )
-            self._remove_source_receipt(source, source_receipt, cancelled)
+            self._remove_source_receipt(source, _MoveReceipt(source_receipt, published), cancelled)
+        except _DestinationChanged:
+            raise
         except OSError as exc:
             self._log_io_failure("remove_source", exc)
             raise _SourceDeleteFailed(
@@ -2002,11 +2209,14 @@ class FileOperationService:
         source: str,
         destination: str,
         cancelled: Event,
+        *, approval: ReplacementApproval | None = None,
     ) -> None:
         if cancelled.is_set():
             raise _OperationCancelled
         if not os.path.isdir(source) and not os.path.isdir(destination):
             try:
+                if approval is not None and not approval.matches(source, destination):
+                    raise FileExistsError(destination)
                 os.replace(source, destination)
                 if os.path.lexists(source) or not os.path.lexists(destination):
                     raise OSError(tr('置換後の事後条件を満たしていません'))
@@ -2016,8 +2226,13 @@ class FileOperationService:
                     self._log_io_failure("replace", exc)
                     raise
         source_receipt = self._capture_source_receipt(source)
-        self._copy_atomic_replace(source, destination, cancelled)
+        if approval is None:
+            published = self._copy_atomic_replace(source, destination, cancelled)
+        else:
+            published = self._copy_atomic_replace(source, destination, cancelled, approval=approval)
         if cancelled.is_set():
+            if isinstance(published, _PublishedCopy):
+                published.verify_all()
             raise _SourceDeleteFailed(
                 tr('置換先は公開済みですが、キャンセルにより元項目を残しました')
             )
@@ -2028,7 +2243,9 @@ class FileOperationService:
                     source,
                     destination,
                 )
-            self._remove_source_receipt(source, source_receipt, cancelled)
+            self._remove_source_receipt(source, _MoveReceipt(source_receipt, published), cancelled)
+        except _DestinationChanged:
+            raise
         except OSError as exc:
             self._log_io_failure("remove_source", exc)
             raise _SourceDeleteFailed(
@@ -2048,13 +2265,6 @@ class FileOperationService:
             )
         if not os.path.lexists(destination):
             raise OSError(tr('置換先の完成を確認できません'))
-
-    @staticmethod
-    def _remove_source(source: str) -> None:
-        if os.path.isdir(source):
-            shutil.rmtree(source)
-        else:
-            os.unlink(source)
 
     @classmethod
     def _capture_source_receipt(
@@ -2116,13 +2326,24 @@ class FileOperationService:
     def _remove_source_receipt(
         cls,
         source: str,
-        receipt: tuple[_SourceReceiptEntry, ...],
+        receipt: _MoveReceipt | tuple[_SourceReceiptEntry, ...],
         cancelled: Event,
     ) -> None:
         """Remove only receipt-matched objects, never recursively delete a root."""
+        publication = None
+        if isinstance(receipt, _MoveReceipt):
+            publication = receipt.published
+            if not isinstance(publication, _PublishedCopy):
+                raise _DestinationChanged
+            receipt = receipt.source
         current = cls._capture_source_receipt(source)
         if current != receipt:
             raise OSError(errno.EBUSY, tr('コピー中に元項目が変更されたため残しました'), source)
+
+        if publication is not None:
+            if publication.stamps.keys() != {entry.relative_path for entry in receipt}:
+                raise _DestinationChanged
+            publication.verify_all()
 
         expected = {item.relative_path: item for item in receipt}
         ordered = sorted(
@@ -2189,6 +2410,12 @@ class FileOperationService:
             )
             if not same_identity or not same_content_stamp:
                 raise OSError(errno.EBUSY, tr('コピー元の項目が置き換わったため残しました'), path)
+            if publication is not None:
+                if entry.relative_path:
+                    publication.verify("")
+                publication.verify(entry.relative_path)
+            if cancelled.is_set():
+                raise OSError(errno.ECANCELED, tr('キャンセルにより元項目を残しました'), source)
             if entry.kind == "directory":
                 os.rmdir(path)
             else:
@@ -2223,11 +2450,23 @@ class FileOperationService:
             candidate = parent
         return False
 
+    @staticmethod
+    def _decision_requires_existing_target(request, source: str, destination: str) -> bool:
+        if not request.decisions:
+            return False
+        decision = request.decisions.get(transfer_key(source, destination))
+        return decision is not None and decision.choice in ("skip", "replace", "merge")
+
     def _collision_resolution(
         self,
         request: FileOperationRequest,
+        source: str,
         destination: str,
     ) -> str:
+        if request.decisions is not None:
+            decision = request.decisions.get(transfer_key(source, destination))
+            return decision.choice if decision else FileCollisionPolicy.SKIP.value
+        # Compatibility for direct, destination-only service requests.
         destination_key = self._path_key(destination)
         for path, resolution in request.collision_resolutions:
             if self._path_key(path) == destination_key:
@@ -2309,10 +2548,6 @@ class FileOperationService:
             uuid.uuid4().hex,
             uuid.uuid4().hex,
         )
-
-    @staticmethod
-    def _remove_temporary(path: str) -> None:
-        FileOperationArtifactPolicy.cleanup_staging_path(path)
 
     @staticmethod
     def _failure(
@@ -2561,7 +2796,7 @@ class FileOperationService:
             state=(
                 FileOperationItemState.DESTINATION_PUBLISHED_SOURCE_REMAINS
                 if operation is FileOperationKind.MOVE
-                and destination_exists
+                and error.published and destination_exists
                 and source_exists
                 else FileOperationItemState.FAILED
             ),

@@ -575,6 +575,9 @@ class FullscreenChromeController(QObject):
         elif not self.auto_reveal:
             self.hide_overlays()
             self._invalidate_hide_timer()
+        elif self.slider.isSliderDown():
+            self._show_overlay("bottom")
+            self._invalidate_hide_timer()
         elif self.pointer_in_top_trigger or self.pointer_in_top_overlay:
             self._show_overlay("top")
         elif self.pointer_in_bottom_trigger or self.pointer_in_bottom_overlay:

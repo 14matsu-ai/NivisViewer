@@ -36,6 +36,7 @@ class BrowserGenerationBudget:
     def __init__(self):
         self.condition = Condition()
         self.active = 0
+        self.xcf_active = 0
         self.bytes = 0
         self.peak_active = 0
         self.peak_bytes = 0
@@ -80,36 +81,41 @@ class BrowserGenerationBudget:
         # estimate error. No fixed aggregate scratch ceiling on roomy machines.
         return self.max_active, headroom // 2
 
-    def _can_admit(self, cost):
+    def _can_admit(self, cost, xcf=False):
         workers, allowance = self._allowance()
-        return (self.active < workers
-                and (allowance is None or self.bytes + cost <= allowance))
+        # One conversion may overlap the normal lane only with measured headroom.
+        if allowance is None:
+            return self.active < workers
+        available = self.xcf_active == 0 if xcf else self.active - self.xcf_active < workers
+        return workers > 0 and available and self.bytes + cost <= allowance
 
     def can_admit(self, cost):
         with self.condition:
             return self._can_admit(cost)
 
-    def _reserve(self, cost):
+    def _reserve(self, cost, xcf):
+        self.xcf_active += int(xcf)
         self.active += 1
         self.bytes += cost
         self.peak_active = max(self.peak_active, self.active)
         self.peak_bytes = max(self.peak_bytes, self.bytes)
 
-    def try_reserve(self, cost):
+    def try_reserve(self, cost, *, xcf=False):
         with self.condition:
-            if not self._can_admit(cost):
+            if not self._can_admit(cost, xcf):
                 return False
-            self._reserve(cost)
+            self._reserve(cost, xcf)
             return True
 
-    def release(self, cost):
+    def release(self, cost, *, xcf=False):
         with self.condition:
             self.active -= 1
+            self.xcf_active -= int(xcf)
             self.bytes -= cost
             self.condition.notify_all()
 
     @contextmanager
-    def hold(self, item, cancelled, *, cost=None, wait=True, reserved=False):
+    def hold(self, item, cancelled, *, cost=None, wait=True, reserved=False, xcf=False):
         cost = self.estimate(item) if cost is None else cost
         if not reserved:
             with self.condition:
@@ -117,7 +123,7 @@ class BrowserGenerationBudget:
                     if cancelled.is_set():
                         raise InterruptedError
                     # Recheck after every wait; published memory can change.
-                    if self._can_admit(cost):
+                    if self._can_admit(cost, xcf):
                         break
                     self.deferred_count += 1
                     if not wait:
@@ -125,13 +131,13 @@ class BrowserGenerationBudget:
                     self.condition.wait(.05)
                 if cancelled.is_set():
                     raise InterruptedError
-                self._reserve(cost)
+                self._reserve(cost, xcf)
         try:
             if cancelled.is_set():
                 raise InterruptedError
             yield
         finally:
-            self.release(cost)
+            self.release(cost, xcf=xcf)
 
 
 BROWSER_GENERATION_BUDGET = BrowserGenerationBudget()

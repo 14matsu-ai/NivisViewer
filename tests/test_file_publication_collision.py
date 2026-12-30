@@ -129,8 +129,8 @@ def test_directory_publication_collision_preserves_both_trees(tmp_path, monkeypa
     service = FileOperationService()
     real_copy = service._copy_directory
 
-    def copy_then_compete(src, staging, cancel):
-        real_copy(src, staging, cancel)
+    def copy_then_compete(src, staging, cancel, stamps):
+        real_copy(src, staging, cancel, stamps)
         destination.mkdir()
         (destination / "other.txt").write_bytes(b"competing tree")
 

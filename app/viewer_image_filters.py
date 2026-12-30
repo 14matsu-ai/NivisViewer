@@ -151,6 +151,23 @@ def assign_folder_filter(config, path, preset_id, *, recursive=False) -> None:
     save_folder_filter_changes(config, {filter_path_key(path): rule})
 
 
+def relocate_folder_filters(config, moves) -> None:
+    rules = folder_assignments(config)
+    updated = rules.copy()
+    for source, destination in moves:
+        old, new = filter_path_key(source), filter_path_key(destination)
+        if old == new:
+            continue
+        for key, rule in rules.items():
+            if key == old or key.startswith(old + os.sep):
+                target = new + key[len(old):]
+                if target not in updated:
+                    updated[target] = rule
+                    updated.pop(key, None)
+    if updated != rules:
+        config.apply({FOLDERS: updated}, save=True)
+
+
 def remove_folder_filter_rules(config, paths) -> None:
     rules = folder_assignments(config)
     remaining = rules.keys() - {filter_path_key(path) for path in paths}

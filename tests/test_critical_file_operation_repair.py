@@ -230,12 +230,12 @@ def test_cleanup_failure_is_structured_and_source_is_not_removed(
         "app.file_operation_service.os.rename", fail_publish_after_cross_volume,
     )
 
-    def cleanup_failed(path):
+    def cleanup_failed(path, stamps, parent):
         return ArtifactCleanupResult(str(path), False, "cleanup locked")
 
     monkeypatch.setattr(
         FileOperationArtifactPolicy,
-        "cleanup_staging_path",
+        "cleanup_owned",
         staticmethod(cleanup_failed),
     )
     result = FileOperationService().move([source], destination_folder)
@@ -260,7 +260,7 @@ def test_directory_replace_publish_failure_restores_backup(
     destination.mkdir(parents=True)
     (source / "new.txt").write_text("new", encoding="utf-8")
     (destination / "old.txt").write_text("old", encoding="utf-8")
-    original_replace = os.replace
+    original_rename = os.rename
     backup_paths: list[Path] = []
 
     def fail_publish(old, new):
@@ -268,12 +268,12 @@ def test_directory_replace_publish_failure_restores_backup(
         new_path = Path(new)
         if old_path == destination:
             backup_paths.append(new_path)
-            return original_replace(old, new)
+            return original_rename(old, new)
         if new_path == destination and old_path != backup_paths[0]:
             raise PermissionError("publish locked")
-        return original_replace(old, new)
+        return original_rename(old, new)
 
-    monkeypatch.setattr("app.file_operation_service.os.replace", fail_publish)
+    monkeypatch.setattr("app.file_operation_service.os.rename", fail_publish)
 
     result = FileOperationService().copy(
         [source],
@@ -303,7 +303,7 @@ def test_directory_replace_publish_and_rollback_failure_reports_backup(
     destination.mkdir(parents=True)
     (source / "new.txt").write_text("new", encoding="utf-8")
     (destination / "old.txt").write_text("old", encoding="utf-8")
-    original_replace = os.replace
+    original_rename = os.rename
     backup_paths: list[Path] = []
     rollback_attempts = 0
 
@@ -313,16 +313,16 @@ def test_directory_replace_publish_and_rollback_failure_reports_backup(
         new_path = Path(new)
         if old_path == destination:
             backup_paths.append(new_path)
-            return original_replace(old, new)
+            return original_rename(old, new)
         if new_path == destination:
             if backup_paths and old_path == backup_paths[0]:
                 rollback_attempts += 1
                 raise PermissionError("rollback locked")
             raise PermissionError("publish locked")
-        return original_replace(old, new)
+        return original_rename(old, new)
 
     monkeypatch.setattr(
-        "app.file_operation_service.os.replace",
+        "app.file_operation_service.os.rename",
         fail_publish_and_rollback,
     )
 
@@ -365,8 +365,8 @@ def test_directory_replace_triple_failure_reports_every_remaining_artifact(
     destination.mkdir(parents=True)
     (source / "new.txt").write_text("new", encoding="utf-8")
     (destination / "old.txt").write_text("old", encoding="utf-8")
-    original_replace = os.replace
-    original_cleanup = FileOperationArtifactPolicy.cleanup_staging_path
+    original_rename = os.rename
+    original_cleanup = FileOperationArtifactPolicy.cleanup_owned
     backup_paths: list[Path] = []
     staging_paths: list[Path] = []
 
@@ -375,15 +375,15 @@ def test_directory_replace_triple_failure_reports_every_remaining_artifact(
         new_path = Path(new)
         if old_path == destination:
             backup_paths.append(new_path)
-            return original_replace(old, new)
+            return original_rename(old, new)
         if new_path == destination:
             if backup_paths and old_path == backup_paths[0]:
                 raise PermissionError("rollback locked")
             staging_paths.append(old_path)
             raise PermissionError("publish locked")
-        return original_replace(old, new)
+        return original_rename(old, new)
 
-    def fail_staging_cleanup(path):
+    def fail_staging_cleanup(path, stamps, parent):
         target = Path(path)
         if staging_paths and target == staging_paths[0]:
             return ArtifactCleanupResult(
@@ -391,15 +391,15 @@ def test_directory_replace_triple_failure_reports_every_remaining_artifact(
                 False,
                 "staging cleanup locked",
             )
-        return original_cleanup(path)
+        return original_cleanup(path, stamps, parent)
 
     monkeypatch.setattr(
-        "app.file_operation_service.os.replace",
+        "app.file_operation_service.os.rename",
         fail_publish_and_rollback,
     )
     monkeypatch.setattr(
         FileOperationArtifactPolicy,
-        "cleanup_staging_path",
+        "cleanup_owned",
         staticmethod(fail_staging_cleanup),
     )
 

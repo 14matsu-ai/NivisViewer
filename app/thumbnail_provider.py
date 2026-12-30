@@ -268,6 +268,12 @@ class _ThumbnailWorker(QRunnable):
         self.display_only = False
         self.disk_only = False
 
+    def release_generation_reservation(self):
+        if self.xcf_lane:
+            BROWSER_GENERATION_BUDGET.release(self.generation_cost, xcf=True)
+        else:
+            BROWSER_GENERATION_BUDGET.release(self.generation_cost)
+
     def handoff_receipt(self):
         token = self.size.cache_token if isinstance(self.size, ThumbnailRenderSpec) else self.size
         return (str(self.item.path), token, self.generation, self.request_nonce)
@@ -304,7 +310,7 @@ class _ThumbnailWorker(QRunnable):
         try:
             admission = (BROWSER_GENERATION_BUDGET.hold(
                 self.item, self.cancelled, cost=self.generation_cost, wait=False,
-                reserved=self.generation_reserved)
+                reserved=self.generation_reserved, xcf=self.xcf_lane)
                          if self.generation_work and not self.cache_probe else nullcontext())
             with admission, xcf_worker_scope(defer=not self.xcf_lane):
                 result = _invoke_thumbnail_loader(
@@ -2354,7 +2360,7 @@ class BrowserThumbnailProvider(QObject):
             if (worker.generation_reserved and not worker.run_started.is_set()
                     and worker.generation_cost is not None):
                 worker.generation_reserved = False
-                BROWSER_GENERATION_BUDGET.release(worker.generation_cost)
+                worker.release_generation_reservation()
             worker.cancelled.set()
         self._finalize_close()
         return True
@@ -4188,7 +4194,7 @@ class BrowserThumbnailProvider(QObject):
             if taken and worker.display_only:
                 worker.loader = None
             if taken and worker.generation_reserved:
-                BROWSER_GENERATION_BUDGET.release(worker.generation_cost)
+                worker.release_generation_reservation()
                 worker.generation_reserved = False
             return taken
 
@@ -4374,12 +4380,12 @@ class BrowserThumbnailProvider(QObject):
         # Large requests do not prevent a smaller visible request from fitting.
         for worker, key in sorted(tuple(self._waiting_generation.items()),
                                   key=lambda pair: int(pair[0].priority), reverse=True):
-            if not BROWSER_GENERATION_BUDGET.try_reserve(worker.generation_cost):
+            if not BROWSER_GENERATION_BUDGET.try_reserve(worker.generation_cost, xcf=worker.xcf_lane):
                 continue
             worker.generation_reserved = True
             self._waiting_generation.pop(worker, None)
             if not self._start_worker(worker, worker.priority):
-                BROWSER_GENERATION_BUDGET.release(worker.generation_cost)
+                worker.release_generation_reservation()
                 worker.generation_reserved = False
                 self._requests.remove_owned_request(key, worker)
                 self.submission_rejected.emit(str(worker.item.path), key[2], key[1],

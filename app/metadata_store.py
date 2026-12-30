@@ -72,6 +72,7 @@ class _PendingProgress:
 
 class MetadataStore(QObject):
     history_changed = Signal()
+    history_removed = Signal(object)
     bookmarks_changed = Signal()
     folder_favorites_removed = Signal(object)
     metadata_changed = Signal(str)
@@ -278,6 +279,7 @@ class MetadataStore(QObject):
                 changed = cursor.rowcount > 0
             except sqlite3.DatabaseError as exc:
                 self._disable(exc)
+        self.history_removed.emit(normalized)
         if changed:
             self.history_changed.emit()
 
@@ -294,6 +296,7 @@ class MetadataStore(QObject):
                 changed = cursor.rowcount > 0
             except sqlite3.DatabaseError as exc:
                 self._disable(exc)
+        self.history_removed.emit(None)
         if changed:
             self.history_changed.emit()
 

@@ -1631,23 +1631,34 @@ def test_context_menu_open_with_picker_enablement(
             return FakeSubMenu()
 
         def exec(self, _position):
+            if wait_for_probe:
+                deadline = time.monotonic() + 3
+                while self.actions["関連付けで開く..."].enabled and time.monotonic() < deadline:
+                    qapp.processEvents()
+                    time.sleep(.005)
             return None
 
     monkeypatch.setattr("app.browser_window.QMenu", FakeMenu)
 
+    wait_for_probe = False
     def show_for(path: Path, selected: list[Path]) -> FakeAction:
         select_paths(window, selected)
         row = window.item_model.row_for_path(path)
         index = window.item_model.index(row, 0)
+        window.list_view.doItemsLayout()
         window._show_context_menu(window.list_view.visualRect(index).center())
         return menus[-1]["関連付けで開く..."]  # type: ignore[return-value]
 
-    assert show_for(first, [first]).enabled
-    assert not show_for(child, [child]).enabled
-    assert not show_for(first, [first, second]).enabled
-    first.unlink()
-    assert not show_for(first, [first]).enabled
-    close_window(window, coordinator, qapp)
+    try:
+        assert show_for(first, [first]).enabled
+        assert not show_for(child, [child]).enabled
+        assert not show_for(first, [first, second]).enabled
+        first.unlink()
+        wait_for_probe = True
+        missing = show_for(first, [first])
+        assert not missing.enabled
+    finally:
+        close_window(window, coordinator, qapp)
 
 
 @pytest.mark.parametrize("case", ["empty", "single", "multiple", "folder", "failure", "uninitialized"])

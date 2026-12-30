@@ -258,12 +258,17 @@ def test_cross_volume_move_cancel_rolls_back_completed_copy(
             raise OSError(errno.EXDEV, "cross-volume")
         return original_rename(old, new)
 
-    def completed_copy(_source, target, _cancelled):
-        Path(target).write_bytes(b"copy")
+    # Cancel once the bytes are complete, before publication. Only the
+    # staging file is owned by the copier and eligible for rollback.
+    copy = service.file_copier.copy_to_staging
+
+    def completed_copy(*args, **kwargs):
+        result = copy(*args, **kwargs)
         cancelled.set()
+        return result
 
     monkeypatch.setattr("app.file_operation_service.os.rename", cross_volume_rename)
-    monkeypatch.setattr(service, "_copy_atomic", completed_copy)
+    monkeypatch.setattr(service.file_copier, "copy_to_staging", completed_copy)
 
     result = service.move(
         [source],
@@ -274,6 +279,7 @@ def test_cross_volume_move_cancel_rolls_back_completed_copy(
     assert result.cancelled
     assert source.exists()
     assert not destination.exists()
+    assert not list(destination_folder.iterdir())
 
 
 def test_create_directory_and_invalid_destination_are_safe(tmp_path: Path) -> None:
