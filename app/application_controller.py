@@ -358,8 +358,9 @@ class ApplicationController(QObject):
             window = self._construct_viewer_window()
         return self._register_viewer_window(window)
 
-    def _construct_viewer_window(self) -> ViewerWindow:
+    def _construct_viewer_window(self, *, preparation_only: bool = False) -> ViewerWindow:
         return self._window_factory(
+            **({"preparation_only": True} if preparation_only else {}),
             config_manager=self.config,
             metadata_store=self.metadata_store,
             open_path_handler=self._handle_viewer_open_request,
@@ -378,7 +379,7 @@ class ApplicationController(QObject):
         if active is not None and self.settings.get("open_viewer_behavior") != "always_new":
             return active if isinstance(active, ViewerWindow) else None
         if self._standby_viewer is None:
-            self._standby_viewer = self._construct_viewer_window()
+            self._standby_viewer = self._construct_viewer_window(preparation_only=True)
         target = self._standby_viewer
         return target if isinstance(target, ViewerWindow) else None
 
@@ -417,6 +418,7 @@ class ApplicationController(QObject):
         self._quit_requested = False
         window.activated.connect(self._on_viewer_activated)
         if isinstance(window, ViewerWindow):
+            window.activate_thumbnail_limit()
             window.close_started.connect(self._on_viewer_close_started)
         window.closing.connect(self._on_viewer_closing)
         window.slideshow_stopped.connect(

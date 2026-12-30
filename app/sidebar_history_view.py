@@ -4,7 +4,7 @@ from PySide6.QtWidgets import QListView
 
 from .item_tooltip_controller import ItemTooltipController
 
-from .drag_drop import paths_from_mime_data
+from .drag_drop import DragPaths, paths_from_mime_data
 
 
 class SidebarHistoryView(QListView):
@@ -13,6 +13,7 @@ class SidebarHistoryView(QListView):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.drag_paths = DragPaths()
         self._item_tooltips = ItemTooltipController(self)
         self.double_click_to_open = False
         self._ignore_release = False
@@ -46,7 +47,7 @@ class SidebarHistoryView(QListView):
         if self._sidebar_file_operations_disabled:
             resolver = self.sidebar_add_candidate_resolver
             if not (callable(resolver) and resolver(
-                paths_from_mime_data(event.mimeData()), event.modifiers(), event.source(),
+                self.drag_paths.resolve(event.mimeData()), event.modifiers(), event.source(),
             )):
                 event.ignore()
                 return False
@@ -72,25 +73,27 @@ class SidebarHistoryView(QListView):
             return False
         resolver = self.shift_favorite_candidate_resolver
         return not callable(resolver) or bool(
-            resolver(paths_from_mime_data(event.mimeData()), event.source())
+            resolver(self.drag_paths.resolve(event.mimeData()), event.source())
         )
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
-        if (self._folder_drop_enabled or self._shift_favorite_drop_enabled) and paths_from_mime_data(event.mimeData()):
+        if (self._folder_drop_enabled or self._shift_favorite_drop_enabled) and self.drag_paths.hover(event.mimeData(), entering=True):
             self._accept_history_drop(event)
             return
         event.ignore()
 
     def dragMoveEvent(self, event) -> None:
-        if (self._folder_drop_enabled or self._shift_favorite_drop_enabled) and paths_from_mime_data(event.mimeData()):
+        if (self._folder_drop_enabled or self._shift_favorite_drop_enabled) and self.drag_paths.hover(event.mimeData()):
             self._accept_history_drop(event)
             return
         event.ignore()
 
     def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:
+        self.drag_paths.clear()
         event.accept()
 
     def dropEvent(self, event: QDropEvent) -> None:
+        self.drag_paths.clear()
         paths = paths_from_mime_data(event.mimeData())
         if not (self._folder_drop_enabled or self._shift_favorite_drop_enabled) or not paths:
             event.ignore()

@@ -306,6 +306,7 @@ class CachedThumbnail:
     frame_height: int
     low_resolution_placeholder: bool = False
     page_count: int | None = None
+    folder_identity: ThumbnailSourceIdentity | None = None
 
 
 class ThumbnailDiskCache:
@@ -713,8 +714,10 @@ class ThumbnailDiskCache:
                         suffix = Path(cover_path or row[15] or item.path).suffix
                         refresh = spec is not None and spec.legacy_requires_refresh(row[14], suffix)
                         low = spec is not None and row[10] not in exact_tokens and edge < spec.long_edge * .95
+                        folder_identity = (ThumbnailSourceIdentity(normalized, item.kind.value, *row[2:10])
+                                           if cover_path and item.kind is BrowserItemKind.FOLDER else None)
                         return CachedThumbnail(image, int(row[10]), int(row[11]), int(row[12]),
-                                               low or refresh, row[13])
+                                               low or refresh, row[13], folder_identity)
             finally:
                 if not released:
                     self._release_read_handle(handle, filename)

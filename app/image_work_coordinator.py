@@ -1,6 +1,6 @@
 from __future__ import annotations
 from .raster_execution_budget import RASTER_EXECUTION_BUDGET
-from .browser_generation_budget import browser_generation_workers, browser_read_workers
+from .browser_generation_budget import BROWSER_GENERATION_BUDGET, browser_read_workers
 
 from enum import IntEnum
 import logging
@@ -64,7 +64,7 @@ class ImageWorkCoordinator(QObject):
         self._browser_read_pool = QThreadPool(self)
         self._browser_read_pool.setMaxThreadCount(browser_read_workers())
         self._browser_generation_pool = QThreadPool(self)
-        self._browser_generation_pool.setMaxThreadCount(browser_generation_workers())
+        BROWSER_GENERATION_BUDGET.register_pool(self._browser_generation_pool)
         self._browser_paused = False
         self._interactive_depth = 0
         self._accepting_requests = True

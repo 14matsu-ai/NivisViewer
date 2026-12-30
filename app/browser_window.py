@@ -213,7 +213,6 @@ from .drag_drop import (
     choose_drop_operation,
     is_invalid_drop_target,
     is_lexically_supported_viewer_path,
-    paths_from_mime_data,
 )
 from .explorer_list_view import ExplorerListView, PathDropTreeView
 from .favorite_item_delegate import FavoriteItemDelegate, HistoryItemDelegate
@@ -804,6 +803,9 @@ class BrowserWindow(QMainWindow):
         )
         if page_count_ready is not None:
             page_count_ready.connect(self._on_page_count_ready)
+        cache_cleared = getattr(self.thumbnail_provider, "cache_cleared", None)
+        if cache_cleared is not None:
+            cache_cleared.connect(self._on_thumbnail_cache_cleared)
         resumed = getattr(self.thumbnail_provider, "scheduling_resumed", None)
         if resumed is not None:
             resumed.connect(self._schedule_thumbnail_requests)
@@ -1230,6 +1232,8 @@ class BrowserWindow(QMainWindow):
         self._visible_submission_timer.timeout.connect(self._submit_visible_thumbnail_batch)
         self._visible_submission_queue = deque()
         self._visible_submission_context = None
+        from .browser_generation_budget import BROWSER_GENERATION_BUDGET
+        self._set_scroll_activity = BROWSER_GENERATION_BUDGET.bind_scroll(self)
         self._scroll_idle_timer = QTimer(self)
         self._scroll_idle_timer.setSingleShot(True)
         self._scroll_idle_timer.setInterval(180)
@@ -1407,6 +1411,10 @@ class BrowserWindow(QMainWindow):
             target,
         ):
             self._snapshot_reconcile_pending = False
+            # The next navigation can fail before committing a new location,
+            # including between snapshot publication and the queued refresh.
+            if self._pending_scan is None:
+                self._interrupt_snapshot_acquisition()
 
         pending = self._pending_scan
         if (
@@ -1595,6 +1603,9 @@ class BrowserWindow(QMainWindow):
         if pending is None or self._shutdown_prepared:
             return
         if result.cancelled:
+            if pending.navigation_source == "snapshot_reconcile":
+                self._snapshot_reconcile_pending = False
+                self._interrupt_snapshot_acquisition()
             self._scan_batch_timer.stop()
             if pending.committed:
                 self.item_model.cancel_directory_scan(
@@ -1625,6 +1636,8 @@ class BrowserWindow(QMainWindow):
             )
 
         self._store_folder_snapshot(result.path, items)
+        if pending.refresh and getattr(self.thumbnail_provider, '_retained_display_enabled', False):
+            self.thumbnail_provider.listing_confirmed()
 
         if pending.refresh:
             state = self._capture_list_view_state()
@@ -1632,7 +1645,7 @@ class BrowserWindow(QMainWindow):
             items = self.item_model.reuse_known_page_counts(items)
             # Watch notifications describe the directory, not every failed
             # item. Same-fingerprint lock recovery belongs to the finite retry ledger.
-            filesystem_change = pending.navigation_source == "filesystem_watch"
+            filesystem_change = pending.navigation_source in {"filesystem_watch", "snapshot_reconcile"}
             listing_changed = tuple(items) != self.item_model.source_items
             retry_failed_requested = (
                 pending.retry_failed_thumbnails
@@ -1696,7 +1709,7 @@ class BrowserWindow(QMainWindow):
             # by the newer scan generation, so explicitly re-arm the bounded
             # visible-range request here. Compatible memory/disk thumbnails
             # remain provider cache hits; only missing visible work starts.
-            if listing_changed or retry_failed or not filesystem_change:
+            if listing_changed or retry_failed or pending.navigation_source != "filesystem_watch":
                 self._schedule_thumbnail_requests(0)
         else:
             pending.buffered_entries.clear()
@@ -1782,7 +1795,9 @@ class BrowserWindow(QMainWindow):
         if snapshot_reconcile_path is not None:
             QTimer.singleShot(
                 0,
-                lambda path=snapshot_reconcile_path: self._start_snapshot_reconcile(path),
+                lambda path=snapshot_reconcile_path, serial=pending.generation: (
+                    self._start_snapshot_reconcile(path) if serial == self._scan_generation else None
+                ),
             )
 
     def _on_scan_failed(self, error: BrowserScanError) -> None:
@@ -1807,6 +1822,7 @@ class BrowserWindow(QMainWindow):
             self.navigation_history.remove_recent(str(pending.path))
         if pending.navigation_source == "snapshot_reconcile":
             self._snapshot_reconcile_pending = False
+            self._interrupt_snapshot_acquisition()
         if pending.committed:
             self.item_model.cancel_directory_scan(
                 generation=pending.generation
@@ -1861,8 +1877,8 @@ class BrowserWindow(QMainWindow):
         self._sync_browser_controls()
         self.config.set("last_browser_path", str(pending.path))
         self._generation = self.thumbnail_provider.begin_generation()
-        if location_changed and getattr(self.thumbnail_provider, '_retained_display_enabled', False):
-            self.thumbnail_provider.clear_memory_cache()
+        if getattr(self.thumbnail_provider, '_retained_display_enabled', False):
+            self.thumbnail_provider.change_location(snapshot=pending.snapshot_hit)
         self._thumbnail_scroll_direction = 1
         self._restoring_list_view_state = True
         try:
@@ -1961,8 +1977,14 @@ class BrowserWindow(QMainWindow):
             self._rollback_pending_history(pending)
         self._discard_pending_scan_buffers(pending)
         self._pending_scan = None
-        if pending.snapshot_hit:
+        if pending.snapshot_hit or pending.navigation_source == "snapshot_reconcile":
             self._snapshot_reconcile_pending = False
+            self._interrupt_snapshot_acquisition()
+
+    def _interrupt_snapshot_acquisition(self):
+        if not self._shutdown_prepared and getattr(self.thumbnail_provider, "_retained_display_enabled", False):
+            self.thumbnail_provider.listing_interrupted()
+            self._schedule_thumbnail_requests(0)
 
     def _restart_pending_scan(self, pending: _PendingDirectoryScan) -> bool:
         if self._pending_scan is not pending:
@@ -2090,6 +2112,7 @@ class BrowserWindow(QMainWindow):
             return
         if not self._refresh_current_folder(navigation_source="snapshot_reconcile"):
             self._snapshot_reconcile_pending = False
+            self._interrupt_snapshot_acquisition()
 
     def _navigate_from_folder_snapshot(
         self,
@@ -2157,6 +2180,9 @@ class BrowserWindow(QMainWindow):
             )
         self._restore_pending_scan_location(pending, final=False)
         self._apply_pending_browser_focus(final=False)
+        if getattr(self.thumbnail_provider, "_retained_display_enabled", False):
+            self._restore_visible_memory_thumbnails()
+            self._schedule_thumbnail_requests(0)
         self._scan_batch_timer.stop()
         if pending.remaining_item_offset < len(pending.remaining_items):
             self._scan_batch_timer.start(0)
@@ -4173,6 +4199,9 @@ class BrowserWindow(QMainWindow):
             for candidate in candidates:
                 if candidate.success and candidate.source_path and candidate.destination_path:
                     relocations.append((candidate.source_path, candidate.destination_path))
+        if getattr(self.thumbnail_provider, '_retained_display_enabled', False):
+            self.thumbnail_provider.invalidate_transfers(
+                (*request.source_paths, *(destination for _, destination in relocations)))
         self._tree_mutation_relocations.extend(relocations)
         for source, destination in relocations:
             self.navigation_history.relocate_tree(source, destination)
@@ -4983,6 +5012,7 @@ class BrowserWindow(QMainWindow):
             self._visible_submission_queue.clear()
             self._browser_search_timer.stop()
             self._scroll_idle_timer.stop()
+            self._set_scroll_activity(False)
             self._scan_status_timer.stop()
             self._scan_batch_timer.stop()
             self._directory_change_timer.stop()
@@ -9087,13 +9117,15 @@ class BrowserWindow(QMainWindow):
             return  # Its new viewport plan supersedes this continuation.
         deadline = monotonic() + 0.002
         request_token = self.thumbnail_render_spec.cache_token
+        needs_check = getattr(self.thumbnail_provider, "needs_visible_check", None)
         while self._visible_submission_queue:
             row, path, revision, priority = self._visible_submission_queue.popleft()
             item = self.item_model.item_at(row)
             if (item is not None and item.path == path and item.thumbnail_revision == revision
                     and self._file_mutation_for_path(item.path) is None
                     and item.can_generate_preview
-                    and not self.item_model._has_compatible_thumbnail(item, request_token)):
+                    and (not self.item_model._has_compatible_thumbnail(item, request_token)
+                         or (needs_check is not None and needs_check(item, request_token)))):
                 self.thumbnail_provider.request(
                     item, self.thumbnail_render_spec,
                     generation=self._generation, priority=priority,
@@ -9143,6 +9175,16 @@ class BrowserWindow(QMainWindow):
                 metrics.smooth_pixmap_transform,
             )
         return spec
+
+    def _on_thumbnail_cache_cleared(self) -> None:
+        if self._shutdown_prepared:
+            return
+        # Fence reads and cover validations issued before the asynchronous
+        # disk clear completed, including pending RAM notifications.
+        self._generation = self.thumbnail_provider.begin_generation(retry_failed=True)
+        self.thumbnail_provider.clear_memory_cache()
+        self.item_model.clear_thumbnails()
+        self._schedule_thumbnail_requests(0)
 
     def _refresh_thumbnail_encoding_policy(self) -> None:
         if self._shutdown_prepared:
@@ -9200,6 +9242,8 @@ class BrowserWindow(QMainWindow):
             self._thumbnail_request_timer.start(delay)
 
     def _on_list_scrolled(self, value: int) -> None:
+        if self._shutdown_prepared:
+            return
         now = monotonic()
         if self._restoring_list_view_state or self.list_view.reflowing_thumbnail_grid:
             self._last_scroll_value = int(value)
@@ -9207,6 +9251,7 @@ class BrowserWindow(QMainWindow):
             return
         raw_delta = int(value) - self._last_scroll_value
         if raw_delta:
+            self._set_scroll_activity(True)
             self._list_scroll_epoch += 1
             self._thumbnail_scroll_direction = 1 if raw_delta > 0 else -1
         delta = abs(raw_delta)
@@ -9235,6 +9280,7 @@ class BrowserWindow(QMainWindow):
         self._scroll_idle_timer.start()
 
     def _on_scroll_idle(self) -> None:
+        self._set_scroll_activity(False)
         self._fast_scrolling = False
         self._schedule_thumbnail_requests(0)
         if (
@@ -10259,18 +10305,13 @@ class BrowserWindow(QMainWindow):
     ) -> Qt.DropAction:
         if source in {self.favorite_view, self.favorite_view.viewport()}:
             return Qt.DropAction.MoveAction
+        paths = self.favorite_view.drag_paths.resolve(mime) if mime is not None else ()
         if self.sidebar_drop_disable_file_operations:
-            paths = paths_from_mime_data(mime) if mime is not None else ()
             return (Qt.DropAction.CopyAction
                     if self._sidebar_add_candidate(paths, modifiers, source)
                     else Qt.DropAction.IgnoreAction)
-        if self._shift_favorite_drop_requested(
-            modifiers, source,
-            paths_from_mime_data(mime) if mime is not None else (),
-        ):
-            paths = paths_from_mime_data(mime) if mime is not None else ()
-            if source is not self.list_view or self._browser_drop_paths_are_all_folders(paths):
-                return Qt.DropAction.CopyAction
+        if self._shift_favorite_drop_requested(modifiers, source, paths):
+            return Qt.DropAction.CopyAction
         target_entry = self.folder_bookmark_model.entry_at(index)
         if target_entry is None or target_entry.kind != "folder":
             return Qt.DropAction.CopyAction

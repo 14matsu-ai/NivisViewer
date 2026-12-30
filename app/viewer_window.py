@@ -69,7 +69,7 @@ from .config_manager import (
     SLIDESHOW_INTERVAL_MIN_MS,
     ConfigManager,
 )
-from .drag_drop import FolderDropProbe
+from .drag_drop import DragPaths, FolderDropProbe
 from .external_drop_open import ExternalDropOpenController
 from .fullscreen_chrome import FullscreenChromeController
 from .image_cache import CachedImage
@@ -269,6 +269,7 @@ class ViewerWindow(QMainWindow):
         image_work_coordinator: ImageWorkCoordinator | None = None,
         path_availability_service: PathAvailabilityService | None = None,
         file_operation_coordinator: FileOperationCoordinator | None = None,
+        preparation_only: bool = False,
     ) -> None:
         super().__init__()
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
@@ -728,6 +729,14 @@ class ViewerWindow(QMainWindow):
         self.config.settings_changed.connect(self.apply_settings)
 
         self._start_fullscreen = bool(self.settings.get("fullscreen"))
+        self._release_thumbnail_limit = None
+        if not preparation_only:
+            self.activate_thumbnail_limit()
+
+    def activate_thumbnail_limit(self) -> None:
+        if self._release_thumbnail_limit is None:
+            from .browser_generation_budget import BROWSER_GENERATION_BUDGET
+            self._release_thumbnail_limit = BROWSER_GENERATION_BUDGET.track_viewer(self)
 
     @property
     def _current_book_key(self) -> str:
@@ -1269,6 +1278,7 @@ class ViewerWindow(QMainWindow):
             self.slider,
             self.status,
         )
+        self._drag_paths = DragPaths()
         self._drop_targets = drop_targets
         # Keep raw navigation-key handling away from editable controls and the
         # virtual page list. Those remain discrete UI commands. The canvas is
@@ -7169,11 +7179,15 @@ class ViewerWindow(QMainWindow):
             return True
         if watched in getattr(self, "_drop_targets", ()):
             if event.type() in {QEvent.Type.DragEnter, QEvent.Type.DragMove}:
-                if ExternalDropOpenController.local_paths(event.mimeData()):
+                if self._drag_paths.hover(
+                    event.mimeData(), entering=event.type() == QEvent.Type.DragEnter
+                ):
                     event.acceptProposedAction()
                     return True
                 event.ignore()
                 return True
+            if event.type() == QEvent.Type.DragLeave:
+                self._drag_paths.clear()
             if event.type() == QEvent.Type.Drop:
                 self._handle_drop_event(event)
                 return True
@@ -7186,6 +7200,7 @@ class ViewerWindow(QMainWindow):
 
     def _handle_drop_event(self, event: QDropEvent) -> bool:
         self.viewer.cancel_pending_canvas_click()
+        self._drag_paths.clear()
         self._drop_active = True
         local_paths = ExternalDropOpenController.local_paths(event.mimeData())
         paths = ExternalDropOpenController.paths(event.mimeData())

@@ -13,7 +13,6 @@ from .file_operation_artifact import FileOperationArtifactPolicy
 
 
 NIVIS_PATHS_MIME = "application/x-nivisviewer-paths+json"
-MAX_DROP_PATHS = 256
 VIEWER_FILE_EXTENSIONS = (
     set(SUPPORTED_EXTENSIONS) | set(ARCHIVE_EXTENSIONS) | set(PDF_EXTENSIONS)
 )
@@ -21,14 +20,12 @@ VIEWER_FILE_EXTENSIONS = (
 
 def normalize_local_paths(
     paths: list[str] | tuple[str, ...],
-    *,
-    maximum: int = MAX_DROP_PATHS,
 ) -> tuple[str, ...]:
     output: list[str] = []
     seen: set[str] = set()
-    for raw in paths[: max(0, int(maximum))]:
+    for raw in paths:
         text = str(raw).strip().strip('"')
-        if not text or "://" in text:
+        if not text or "\x00" in text or "://" in text:
             continue
         path = Path(text)
         if not path.is_absolute():
@@ -45,7 +42,7 @@ def normalize_local_paths(
 
 
 def build_path_mime_data(paths: tuple[str, ...], *, source: str = "browser") -> QMimeData:
-    normalized = normalize_local_paths(paths, maximum=len(paths))
+    normalized = normalize_local_paths(paths)
     mime = QMimeData()
     mime.setUrls([QUrl.fromLocalFile(path) for path in normalized])
     payload = json.dumps(
@@ -74,6 +71,26 @@ def paths_from_mime_data(mime: QMimeData) -> tuple[str, ...]:
             if url.isLocalFile() and url.scheme().casefold() == "file"
         )
     return normalize_local_paths(candidates)
+
+
+class DragPaths:
+    """Cache only hover previews. Always revalidate the final drop payload."""
+
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self._mime = None
+        self._paths = ()
+
+    def hover(self, mime: QMimeData, *, entering=False) -> tuple[str, ...]:
+        if entering or self._mime is not mime:
+            self._paths = paths_from_mime_data(mime)
+            self._mime = mime
+        return self._paths
+
+    def resolve(self, mime: QMimeData) -> tuple[str, ...]:
+        return self._paths if self._mime is mime else paths_from_mime_data(mime)
 
 
 def is_internal_path_mime(mime: QMimeData) -> bool:

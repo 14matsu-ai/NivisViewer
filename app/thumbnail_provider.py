@@ -8,7 +8,8 @@ from collections import OrderedDict, deque
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from enum import Enum
-from functools import lru_cache
+from functools import lru_cache, partial
+from weakref import ref
 import heapq
 import inspect
 import logging
@@ -20,11 +21,13 @@ from time import monotonic
 from typing import Callable
 import zipfile
 
+import shiboken6
 from natsort import natsorted
 from PIL import Image
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal, Slot, QCoreApplication, QThread, QEvent
 from PySide6.QtGui import QImage
 
+from .browser_sort import creation_time_ns
 from .browser_model import (
     BROWSER_IMAGE_EXTENSIONS,
     BrowserItem,
@@ -32,7 +35,7 @@ from .browser_model import (
 )
 from .browser_generation_budget import (
     BROWSER_GENERATION_BUDGET, GenerationAdmissionDeferred,
-    browser_generation_workers, browser_read_workers, refresh_generation_memory,
+    browser_read_workers, refresh_generation_memory,
 )
 from .browser_thumbnail_scheduler import ThumbnailPriority
 from .archive_backend import MAX_IMAGE_ENTRY_BYTES
@@ -170,6 +173,8 @@ class ThumbnailLoadResult:
     display_surfaces: tuple = ()
     display_nonce: object = None
     generation_deferred: bool = False
+    snapshot_mismatch: bool = False
+    verified_memory: bool = False
     disk_admission_revision: tuple[int, int] | None = None
 
     @property
@@ -231,6 +236,23 @@ class _ThumbnailWorkerSignals(QObject):
     page_count_discovered = Signal(str, int, int)
 
 
+class _PoolRun(QRunnable):
+    """One auto-deleted Qt submission, distinct from the retained request."""
+
+    def __init__(self, worker, wake):
+        super().__init__()
+        self.worker = ref(worker)
+        self.cancelled = worker.cancelled
+        self.wake = wake
+
+    def run(self):
+        try:
+            self.worker().run()
+        finally:
+            # Only a wakeup. Qt still owns this runnable until native deletion.
+            self.wake.emit()
+
+
 class _ThumbnailWorker(QRunnable):
     def __init__(
         self,
@@ -241,8 +263,8 @@ class _ThumbnailWorker(QRunnable):
         priority: ThumbnailPriority = ThumbnailPriority.VISIBLE,
     ) -> None:
         super().__init__()
-        # Provider retains native ownership until pool quiescence, including
-        # the post-run epilogue and queued handoff/completion delivery.
+        self.pool_run: _PoolRun | None = None
+        self.location_epoch = None
         self.setAutoDelete(False)
         self.queue_lock = Lock()
         self.request_nonce = object()
@@ -324,7 +346,7 @@ class _ThumbnailWorker(QRunnable):
                 )
                 if self.display_plan is not None and not self.cancelled.is_set():
                     loaded = result if isinstance(result, ThumbnailLoadResult) else ThumbnailLoadResult(result)
-                    if loaded.image is not None and not loaded.image.isNull():
+                    if not loaded.verified_memory and loaded.image is not None and not loaded.image.isNull():
                         surfaces = self.display_plan.render(loaded.image, self.cancelled)
                         if (loaded.disk_cache_hit and self.display_plan.display_mode == 'center_crop'
                                 and len(surfaces) == 1):
@@ -365,8 +387,7 @@ class _ThumbnailWorker(QRunnable):
         if self.display_only:
             loaded = result if isinstance(result, ThumbnailLoadResult) else ThumbnailLoadResult(result)
             result = replace(loaded, display_nonce=self.request_nonce)
-            # Keep the native runnable through pool quiescence, but release
-            # its RAM-only input closure as soon as processing has finished.
+            # Release RAM-only input before the native submission retires.
             self.loader = None
         self.signals.finished.emit(
             str(self.item.path),
@@ -398,6 +419,7 @@ class BrowserThumbnailProvider(QObject):
     cache_cleared = Signal()
     scheduling_resumed = Signal()
     capacity_released = Signal()
+    _collection_requested = Signal()
     submission_rejected = Signal(str, int, object, object)
     work_settled = Signal(str, int, object, object, str)
 
@@ -432,8 +454,10 @@ class BrowserThumbnailProvider(QObject):
         self._distinct_surface_reference_counts = {}
         self._coordinator = image_work_coordinator
         self._pool = QThreadPool(self)
-        self._pool.setMaxThreadCount(browser_generation_workers() if max_workers is None
-                                     else max(1, int(max_workers)))
+        if max_workers is None:
+            BROWSER_GENERATION_BUDGET.register_pool(self._pool)
+        else:
+            self._pool.setMaxThreadCount(max(1, int(max_workers)))
         self._read_pool = QThreadPool(self)
         self._read_pool.setMaxThreadCount(browser_read_workers())
         self._requests = ThumbnailRequests()
@@ -443,8 +467,11 @@ class BrowserThumbnailProvider(QObject):
         self._admission_timer = QTimer(self)
         self._admission_timer.setInterval(100)
         self._admission_timer.timeout.connect(self._retry_generation_admission)
+        self._retry_visible_on_capacity = False
         self._owned_collection_timer = QTimer(self)
-        self._owned_collection_timer.setInterval(250)
+        self._owned_collection_timer.setSingleShot(True)
+        self._owned_collection_timer.setInterval(16)
+        self._collection_requested.connect(self._schedule_collection)
         self._owned_collection_timer.timeout.connect(self._collect_owned_workers)
         self.background_request_limit = 4
         self.background_read_request_limit = 2 * browser_read_workers()
@@ -470,6 +497,8 @@ class BrowserThumbnailProvider(QObject):
             tuple[object, ...], _ThumbnailSaveRequest
         ] = OrderedDict()
         self._retry_save_bytes = 0
+        # Only weak borrows of existing cache entries, never another pixel queue.
+        self._resident_saves = OrderedDict()
         self._retry_save_max_items = 64
         self._retry_save_max_bytes = 32 * 1024 * 1024
         self._save_enqueue_backpressured = False
@@ -497,6 +526,11 @@ class BrowserThumbnailProvider(QObject):
         self._display_working_set_count = 0
         self._nonresident_saved_reads = OrderedDict()
         self._retained_display_enabled = False
+        self._listing_pending = False
+        self._snapshot_checked: set[str] | None = None
+        self._snapshot_stale: set[str] = set()
+        self._location_epoch = 0
+        self._folder_receipts = {}
         self._display_budget_callback = None
         self._display_pending_bytes = 0
         self._display_growth_asked = 0
@@ -702,8 +736,104 @@ class BrowserThumbnailProvider(QObject):
             self._permanent_failures.discard(failure_key)
         return True
 
+    def change_location(self, *, snapshot: bool) -> None:
+        # Keep the managed LRU and its display derivatives. A folder mtime
+        # cannot validate an edited cover inside it.
+        # Only speculative background acquisition waits for the listing.
+        # Visible RAM can paint immediately, with validation on the read lane.
+        self._listing_pending = snapshot
+        self._snapshot_checked = set() if snapshot else None
+        self._snapshot_stale.clear()
+        self._location_epoch += 1
+        with self._failure_lock:
+            self._failed.clear()
+            self._permanent_failures.clear()
+
+    def _resident(self, key):
+        receipt = self._folder_receipts.get(key)
+        if receipt and receipt[0] != self._location_epoch:
+            return None
+        return self._cache.get(key)
+
+    def invalidate_transfers(self, paths):
+        roots = {self._path_key(path) for path in paths}
+        if not roots:
+            return
+        # Walk each distinct cached parent chain once, without stat calls
+        # or a paths-by-selected-items cross product.
+        affected = dict.fromkeys(roots, True)
+        for path in tuple(self._cache_keys_by_path):
+            if path not in affected:
+                current = os.path.dirname(path)
+                ancestors = []
+                while current not in affected:
+                    ancestors.append(current)
+                    parent = os.path.dirname(current)
+                    if parent == current:
+                        break
+                    current = parent
+                match = affected.get(current, False)
+                for directory in ancestors:
+                    affected[directory] = match
+                if not match:
+                    continue
+            elif not affected[path]:
+                continue
+            for key in tuple(self._cache_keys_by_path.get(path, ())):
+                self._evict_browser_cache_key(key)
+
+    def listing_confirmed(self) -> None:
+        # A child cover can change during the directory scan without changing
+        # the folder's own timestamps. Recheck borrowed covers on visible use.
+        if self._snapshot_checked is not None:
+            self._location_epoch += 1
+        self._listing_pending = False
+        self._snapshot_checked = None
+        self._snapshot_stale.clear()
+
+    def listing_interrupted(self) -> None:
+        # Let acquisition resume, but keep checking unconfirmed rows on use.
+        if self._listing_pending:
+            self._listing_pending = False
+            self.capacity_released.emit()
+
+    def needs_visible_check(self, item, token):
+        if self._snapshot_checked is None and not item.is_folder:
+            return False
+        path = self._path_key(item.path)
+        if path in self._snapshot_stale:
+            return False
+        if self._snapshot_checked is not None and path not in self._snapshot_checked:
+            return True
+        receipt = self._folder_receipts.get((path, token, item.thumbnail_revision))
+        return receipt is not None and receipt[0] != self._location_epoch
+
+    def _snapshot_probe(self, item, size, cancel_token, thumbnail_priority,
+                        provisional_callback, page_count_callback, *, probe, memory):
+        # Match the scanner's lexical (non-following) identity. Do not decode
+        # or persist newly discovered bytes under a snapshot's old revision.
+        try:
+            current = item.path.stat(follow_symlinks=False)
+        except OSError:
+            current = None
+        # Folder contents are validated by the cover receipt, since a
+        # directory entry's mtime can lag the direct Windows stat.
+        if (current is None or item.is_folder != stat.S_ISDIR(current.st_mode)
+                or (not item.is_folder and not stat.S_ISREG(current.st_mode))
+                or (not item.is_folder and current.st_size != item.file_size)
+                or (not item.is_folder and current.st_mtime_ns != item.modified_time_ns)
+                or creation_time_ns(current) != item.created_time_ns):
+            return ThumbnailLoadResult(None, snapshot_mismatch=True, persist_to_disk=False,
+                                       result_kind=PreviewResultKind.CANCELLED)
+        if memory is not None:
+            image = memory()
+            if image is not None:
+                return ThumbnailLoadResult(QImage(image), verified_memory=True, persist_to_disk=False)
+        return probe(item, size, cancel_token, thumbnail_priority, provisional_callback, page_count_callback)
+
     def begin_generation(self, *, retry_failed: bool = False) -> int:
         self._generation += 1
+        self._retry_visible_on_capacity = False
         self._active_request_tokens.clear()
         self._nonresident_saved_reads.clear()
         self._changed_revisions.clear()
@@ -743,7 +873,8 @@ class BrowserThumbnailProvider(QObject):
             return False
         if item.path.suffix.casefold() in XCF_EXTENSIONS and not xcf_loading_enabled():
             return False
-        if (self._closed or self._path_key(item.path) in self._changing_paths
+        if (self._closed or self._path_key(item.path) in self._snapshot_stale
+                or self._path_key(item.path) in self._changing_paths
                 or self._held_for_recycle(item.path)
                 or not self._revision_current(str(item.path), item.thumbnail_revision)):
             return False
@@ -786,10 +917,11 @@ class BrowserThumbnailProvider(QObject):
         )
         self._active_request_tokens.setdefault(path_key, set()).add(cache_token)
         cache_key = (path_key, cache_token, item.thumbnail_revision)
-        cached = self._cache.get(cache_key)
+        checking = self._snapshot_checked is not None and path_key not in self._snapshot_checked
+        cached = self._resident(cache_key)
         if cached is not None and not self.memory_image_compatible(cached):
             cached = None
-        if cached is not None:
+        if cached is not None and not checking:
             self._increment_stat("memory_hit")
             self._cache_entry_priority[cache_key] = max(
                 int(normalized_priority),
@@ -814,7 +946,7 @@ class BrowserThumbnailProvider(QObject):
             )
             return False
 
-        if isinstance(normalized_size, ThumbnailRenderSpec):
+        if not checking and isinstance(normalized_size, ThumbnailRenderSpec):
             candidate = self._memory_candidate(
                 path_key,
                 item.thumbnail_revision,
@@ -865,9 +997,21 @@ class BrowserThumbnailProvider(QObject):
                 normalized_priority,
             )
             worker.cache_probe = bool(self._disk_cache_enabled and self._disk_cache is not None)
+            worker.location_epoch = self._location_epoch
             worker.disk_only = disk_only
             worker.generation_work = True
             worker.probe_loader = self._probe_pipeline
+            receipt = self._folder_receipts.get(cache_key)
+            if receipt and receipt[0] != self._location_epoch and receipt[1] is not None:
+                prior = self._cache.get(cache_key)
+                if prior is not None and self.memory_image_compatible(prior):
+                    worker.cache_probe = True
+                    worker.probe_loader = partial(self._probe_pipeline, folder_memory=(
+                        ref(prior), receipt[1], self._cache_page_counts.get(cache_key)))
+            if checking:
+                worker.cache_probe = True
+                worker.probe_loader = partial(self._snapshot_probe, probe=worker.probe_loader,
+                                              memory=ref(cached) if cached is not None else None)
             worker.signals.generation_deferred.connect(self._on_generation_deferred)
             worker.signals.finished.connect(self._on_finished)
             worker.signals.provisional.connect(self._on_provisional)
@@ -1627,13 +1771,18 @@ class BrowserThumbnailProvider(QObject):
         updates, so restoring a frame cannot reenter the request notification lane.
         """
         path_key = self._path_key(item.path)
-        if (self._closed or generation != self._generation
-                or path_key in self._changing_paths
+        if (self._closed or path_key in self._snapshot_stale or generation != self._generation
+                or path_key in self._changing_paths or self._held_for_recycle(item.path)
                 or not self._revision_current(str(item.path), item.thumbnail_revision)):
             return None
         token = size.cache_token if isinstance(size, ThumbnailRenderSpec) else int(size)
         key = (path_key, token, item.thumbnail_revision)
-        image = self._cache.get(key)
+        # This display loan does not advance a folder receipt. Even when
+        # its parent timestamp matches, the cover must be checked separately.
+        if item.is_folder and self.recycle_paths is not None and any(
+                os.path.dirname(root) == path_key for root in self.recycle_paths.snapshot):
+            return None
+        image = self._cache.get(key) if self._listing_pending else self._resident(key)
         if image is not None and not self.memory_image_compatible(image):
             image = None
         page_count = self._cache_page_counts.get(key)
@@ -1666,9 +1815,11 @@ class BrowserThumbnailProvider(QObject):
         This deliberately performs no filesystem or disk-cache I/O, so the
         Browser workflow can reconcile its near range on the GUI thread.
         """
+        if self._listing_pending or self._path_key(item.path) in self._snapshot_stale:
+            return False
         token = size.cache_token if isinstance(size, ThumbnailRenderSpec) else int(size)
         path_key = self._path_key(item.path)
-        image = self._cache.get((path_key, token, item.thumbnail_revision))
+        image = self._resident((path_key, token, item.thumbnail_revision))
         if image is not None and self.memory_image_compatible(image):
             return True
         if not isinstance(size, ThumbnailRenderSpec):
@@ -1897,6 +2048,7 @@ class BrowserThumbnailProvider(QObject):
     def _cache_index_remove(
         self, key: tuple[str, int, tuple[object, ...]]
     ) -> None:
+        self._folder_receipts.pop(key, None)
         pixel = self._cache_pixels.pop(key, None)
         if pixel is not None:
             self.artifact_memory.release(('cache', key))
@@ -2243,6 +2395,7 @@ class BrowserThumbnailProvider(QObject):
             self._deferred_save_queue.clear()
             self._deferred_save_bytes = 0
             self._retry_save_queue.clear()
+            self._resident_saves.clear()
             self._retry_save_bytes = 0
 
         def clear_disk() -> QImage | None:
@@ -2276,6 +2429,7 @@ class BrowserThumbnailProvider(QObject):
             self._deferred_save_queue.clear()
             self._deferred_save_bytes = 0
             self._retry_save_queue.clear()
+            self._resident_saves.clear()
             self._retry_save_bytes = 0
         # Queued workers cannot emit completion; only running requests remain.
         self._requests.cancel_where(
@@ -2518,9 +2672,9 @@ class BrowserThumbnailProvider(QObject):
         )
 
     def _probe_pipeline(self, item, size, cancel_token=None, thumbnail_priority=ThumbnailPriority.VISIBLE,
-                        provisional_callback=None, page_count_callback=None):
+                        provisional_callback=None, page_count_callback=None, *, folder_memory=None):
         return self._load_pipeline(item, size, cancel_token, thumbnail_priority,
-            provisional_callback, page_count_callback, cache_only=True)
+            provisional_callback, page_count_callback, cache_only=True, folder_memory=folder_memory)
 
     def _generate_pipeline(self, item, size, cancel_token=None, thumbnail_priority=ThumbnailPriority.VISIBLE,
                            provisional_callback=None, page_count_callback=None):
@@ -2535,7 +2689,7 @@ class BrowserThumbnailProvider(QObject):
         thumbnail_priority: ThumbnailPriority = ThumbnailPriority.VISIBLE,
         provisional_callback: Callable[[QImage], None] | None = None,
         page_count_callback: Callable[[int], None] | None = None,
-        *, cache_only=False, skip_disk=False,
+        *, cache_only=False, skip_disk=False, folder_memory=None,
     ) -> ThumbnailLoadResult:
         cache_token = size.cache_token if isinstance(size, ThumbnailRenderSpec) else int(size)
         failure_key = (self._path_key(item.path), cache_token, item.thumbnail_revision)
@@ -2580,6 +2734,18 @@ class BrowserThumbnailProvider(QObject):
                 result_kind=PreviewResultKind.UNAVAILABLE if cached is None else None,
                 persist_to_disk=False,
             )
+
+        if folder_memory is not None and not held_children and not self._is_cancelled(cancel_token):
+            borrow, identity, count = folder_memory
+            cover = Path(identity.cover_path)
+            if (borrow() is not None and (preferred_cover is None or preferred_cover == cover)
+                    and ThumbnailSourceIdentity.capture(
+                        replace(item, modified_time_ns=identity.source_mtime_ns), cover) == identity):
+                image = borrow()
+                if image is not None:
+                    return ThumbnailLoadResult(QImage(image), cover_path=cover, page_count=count,
+                                               verified_memory=True,
+                                               source_identity=identity, persist_to_disk=False)
 
         def publish_page_count(page_count: int) -> None:
             if cancel_token is not None and cancel_token.is_set():
@@ -2639,6 +2805,7 @@ class BrowserThumbnailProvider(QObject):
                         return ThumbnailLoadResult(
                             cached_result.image,
                             page_count=cached_result.page_count,
+                            source_identity=getattr(cached_result, "folder_identity", None),
                             disk_cache_hit=True,
                             disk_admission_revision=admission_revision,
                         )
@@ -2770,7 +2937,7 @@ class BrowserThumbnailProvider(QObject):
                     self._pdf_render_priority(thumbnail_priority),
                     self._smart_crop_cache,
                     publish_page_count,
-                    capture_source_identity=capture_save_identity,
+                    capture_source_identity=capture_save_identity or item.kind is BrowserItemKind.FOLDER,
                     preferred_folder_cover=preferred_cover,
                     use_zippla_cover=self._zippla_cover_enabled,
                     folder_preview=folder_preview,
@@ -3074,8 +3241,45 @@ class BrowserThumbnailProvider(QObject):
             if isinstance(result, ThumbnailLoadResult)
             else ThumbnailLoadResult(result)
         )
+        if loaded.snapshot_mismatch:
+            if self._snapshot_checked is not None:
+                self._snapshot_stale.add(path_key)
+            for key in tuple(self._cache_keys_by_path.get(path_key, ())):
+                if key[2] == modified_at:
+                    self._evict_browser_cache_key(key)
+            if self._snapshot_checked is None:
+                # The scan won the race with this provisional probe. Replan
+                # once from the confirmed model instead of leaving a hole.
+                self.scheduling_resumed.emit()
+            return
         if loaded.generation_deferred:
             return  # A saved-cache miss is not a preview failure or a quiet result.
+        if self._snapshot_checked is not None and loaded.resolved_kind is PreviewResultKind.READY:
+            self._snapshot_checked.add(path_key)
+        if loaded.verified_memory:
+            if pending is None:
+                return
+            cached = self._cache.get(cache_key)
+            if cached is not None and cached.cacheKey() == loaded.image.cacheKey():
+                if loaded.source_identity is not None:
+                    epoch = pending.worker.location_epoch
+                    self._folder_receipts[cache_key] = (epoch, loaded.source_identity)
+                    if epoch != self._location_epoch:
+                        self.scheduling_resumed.emit()
+                self._increment_stat("memory_hit")
+                if pending.priority is not ThumbnailPriority.BACKGROUND:
+                    self._emit_memory_hit(path, generation, loaded.image,
+                                          self._cache_page_counts.get(cache_key), modified_at)
+                self.resident_thumbnail_ready.emit(path, generation, size_token, modified_at)
+            elif pending.priority is not ThumbnailPriority.BACKGROUND:
+                # A budget eviction between validation and GUI delivery
+                # invalidated the loan. Replan instead of reviving it.
+                self.scheduling_resumed.emit()
+            return
+        if loaded.image is None and loaded.resolved_kind is not PreviewResultKind.CANCELLED:
+            receipt = self._folder_receipts.get(cache_key)
+            if receipt is not None and receipt[0] != self._location_epoch:
+                self._evict_browser_cache_key(cache_key)
         provisional = loaded.provisional_image
         if (provisional is not None and not provisional.isNull()
                 and (pending is None or pending.priority is not ThumbnailPriority.BACKGROUND)):
@@ -3151,6 +3355,12 @@ class BrowserThumbnailProvider(QObject):
             self._cache[cache_key] = cached_image
             self._cache_bytes += image_bytes
             self._cache_index_add(cache_key)
+            if modified_at[0] == BrowserItemKind.FOLDER:
+                epoch = pending.worker.location_epoch if pending is not None else None
+                self._folder_receipts[cache_key] = (
+                    self._location_epoch if epoch is None else epoch, loaded.source_identity)
+                if epoch is not None and epoch != self._location_epoch:
+                    self.scheduling_resumed.emit()
             if self._retained_display_enabled and (pending is None or pending.priority >= ThumbnailPriority.SELECTED):
                 self._mark_displayed_cache_key(cache_key)
             self._cache_entry_priority[cache_key] = int(
@@ -3353,6 +3563,7 @@ class BrowserThumbnailProvider(QObject):
                 return True
             if self._closed:
                 return False
+            self._resident_saves.pop(save_key, None)
             self._remove_deferred_save_locked(save_key)
             self._remove_retry_save_locked(save_key)
             if (
@@ -3387,12 +3598,20 @@ class BrowserThumbnailProvider(QObject):
                     ):
                         self._retry_save_queue[save_key] = queued
                         self._retry_save_bytes += byte_cost
-                    # Do not add another unbounded persistence tier.  The
-                    # completed RAM entry is evicted so the owning workflow
-                    # remains backpressured and will regenerate/re-save it
-                    # after capacity_released instead of reporting a RAM hit
-                    # as settled.
-                    self._evict_cache_entry_for_save(item, size)
+                    else:
+                        key = (self._path_key(item.path), save_key[1], item.thumbnail_revision)
+                        resident = self._cache.get(key)
+                        if resident is not None and resident.cacheKey() == image.cacheKey():
+                            # The LRU remains free to reclaim the pixels. Keep
+                            # only a bounded retry descriptor until drain.
+                            if len(self._resident_saves) < min(256, self._cache_capacity):
+                                self._resident_saves[save_key] = (
+                                    ref(resident), replace(queued, image=QImage()))
+                        elif (priority == ThumbnailPriority.BACKGROUND
+                              and key not in self._cache_pixels):
+                            # An unowned, incompatible background result cannot
+                            # stand in for the source that still needs saving.
+                            self._evict_cache_entry_for_save(item, size)
                 return False
             self._save_queue.append(queued)
             self._save_queue_bytes += byte_cost
@@ -3429,13 +3648,20 @@ class BrowserThumbnailProvider(QObject):
                 if not self._save_queue:
                     had_pending = bool(
                         self._deferred_save_queue
-                        or self._retry_save_queue
+                        or self._retry_save_queue or self._resident_saves
                     )
                     had_backpressure = self._save_enqueue_backpressured
                     pending_was_released = pending_was_released or had_pending
                     self._save_drain_active = False
                     self._promote_retry_saves_locked()
                     self._promote_deferred_saves_locked()
+                    while not self._save_queue and self._resident_saves:
+                        _, (borrow, descriptor) = self._resident_saves.popitem(last=False)
+                        image = borrow()
+                        if image is not None and image.sizeInBytes() <= self._save_queue_max_bytes:
+                            self._save_queue.append(replace(descriptor, image=QImage(image)))
+                            self._save_queue_bytes += int(image.sizeInBytes())
+                        del image
                     if self._save_queue:
                         self._save_drain_active = True
                         continue
@@ -3621,7 +3847,7 @@ class BrowserThumbnailProvider(QObject):
             tuple[QImage, ThumbnailRenderSpec, int | None]
         ] = []
         for cache_key in self._cache_keys_by_path.get(path_key, ()):
-            image = self._cache.get(cache_key)
+            image = self._resident(cache_key)
             if image is None:
                 continue
             if not self.memory_image_compatible(image):
@@ -3794,6 +4020,11 @@ class BrowserThumbnailProvider(QObject):
         mode = folder_preview.mode if folder_preview else "images_only"
         videos = [] if mode != "images_only" else None
         try:
+            if source_item is not None:
+                # On Windows the parent listing can lag a child directory's
+                # actual mtime. Fence the cover selection against the directory
+                # itself. Disk persistence still checks the original listing.
+                source_item = replace(source_item, modified_time_ns=folder.stat().st_mtime_ns)
             candidates = BrowserThumbnailProvider._folder_image_candidates(
                 folder,
                 cancel_token,
@@ -4186,11 +4417,18 @@ class BrowserThumbnailProvider(QObject):
                 if not self._waiting_generation:
                     self._admission_timer.stop()
                 return True
-            # Once run starts Qt may complete/delete the native runnable before
-            # its queued signal is consumed. Never dereference that pointer.
+            # run() must set run_started under this lock before returning to
+            # Qt. Thus tryTake never acts on a recycled auto-delete address.
+            # Queue clearing and promotion are serialized on the GUI thread.
             if worker.run_started.is_set():
                 return False
             taken = self._try_take_queued(worker)
+            if taken:
+                # tryTake transfers ownership back, so Qt will no longer
+                # delete this submission. Promotion uses a new runnable.
+                shiboken6.delete(worker.pool_run)
+                worker.pool_run = None
+                self._schedule_collection()
             if taken and worker.display_only:
                 worker.loader = None
             if taken and worker.generation_reserved:
@@ -4215,20 +4453,23 @@ class BrowserThumbnailProvider(QObject):
         return True
 
     @Slot()
+    def _schedule_collection(self):
+        if self._owned_workers and not self._owned_collection_timer.isActive():
+            self._owned_collection_timer.start()
+
+    @Slot()
     def _collect_owned_workers(self):
-        if not self._owned_workers:
-            self._owned_collection_timer.stop()
-            return
-        done = (self._coordinator.wait_for_browser(0) if self._coordinator is not None
-                else self._pool.waitForDone(0))
-        if not done or not self._read_pool.waitForDone(0) or not self._xcf_pool.waitForDone(0):
-            return
+        # An invalidated auto-delete wrapper proves that Qt released that
+        # individual run. Do not wait for unrelated pools or trust io_finished.
         with self._pending_lock:
             protected = {pending.worker for pending in self._pending.values()}
         if self._maintenance_worker is not None:
             protected.add(self._maintenance_worker)
         previous_count = len(self._owned_workers)
-        self._owned_workers.intersection_update(protected)
+        for worker in self._owned_workers - protected:
+            run = getattr(worker, "pool_run", None)
+            if run is None or not shiboken6.isValid(run):
+                self._owned_workers.discard(worker)
         if not self._owned_workers:
             self._owned_collection_timer.stop()
         if len(self._owned_workers) < previous_count:
@@ -4239,25 +4480,33 @@ class BrowserThumbnailProvider(QObject):
     @Slot()
     def _notify_capacity_released(self):
         if not self._closed:
+            if self._retry_visible_on_capacity and len(self._owned_workers) < 256:
+                # One queued viewport pass, never replay old paths. Includes
+                # cache misses refused at the probe-to-generation handoff.
+                self._retry_visible_on_capacity = False
+                self.scheduling_resumed.emit()
             self.capacity_released.emit()
 
     def _try_take_queued(self, worker: _ThumbnailWorker) -> bool:
+        run = worker.pool_run
+        if run is None or not shiboken6.isValid(run):
+            return False
         if worker.cache_probe:
             try:
                 if self._coordinator is not None:
-                    return self._coordinator.try_take_browser_read(worker)
-                return self._read_pool.tryTake(worker)
+                    return self._coordinator.try_take_browser_read(run)
+                return self._read_pool.tryTake(run)
             except RuntimeError:
                 return False
         if worker.xcf_lane:
             try:
-                return self._xcf_pool.tryTake(worker)
+                return self._xcf_pool.tryTake(run)
             except RuntimeError:
                 return False
         if self._coordinator is not None:
-            return self._coordinator.try_take_browser(worker)
+            return self._coordinator.try_take_browser(run)
         try:
-            return self._pool.tryTake(worker)
+            return self._pool.tryTake(run)
         except RuntimeError:
             # Teardown can invalidate the Qt pool while a cancellation owner
             # still holds the request's Python record.
@@ -4268,10 +4517,6 @@ class BrowserThumbnailProvider(QObject):
         worker: _ThumbnailWorker,
         priority: ThumbnailPriority,
     ) -> bool:
-        # Collect on the existing idle timer, not for every submitted image.
-        # waitForDone(0) probes/joining several native pools here stalled each
-        # refill batch while the GUI and read workers contended for the GIL.
-        # The hard ownership bound still forces a fence before refusing work.
         if len(self._owned_workers) >= 256:
             self._collect_owned_workers()
         if self._closed or self._paused or worker.cancelled.is_set():
@@ -4280,10 +4525,12 @@ class BrowserThumbnailProvider(QObject):
             return False
         if worker not in self._owned_workers:
             if len(self._owned_workers) >= 256:
-                return False  # Quiesce before growing unconsumed native ownership.
+                if (worker.generation_work and not worker.display_only
+                        and worker.generation == self._generation and not worker.disk_only):
+                    self._retry_visible_on_capacity = True
+                return False
             self._owned_workers.add(worker)
-            if not self._owned_collection_timer.isActive():
-                self._owned_collection_timer.start()
+            self._schedule_collection()
         normalized = ThumbnailPriority(priority)
         worker.display_plan = self._display_plan if isinstance(worker.size, ThumbnailRenderSpec) else None
         if worker.display_plan is not None and not worker.display_only:
@@ -4302,12 +4549,19 @@ class BrowserThumbnailProvider(QObject):
             if (rank > 2 and not compact_saved
                     and self.memory_cache_bytes + minimum_bytes > self._cache_capacity_bytes):
                 worker.display_plan = None
+        run = worker.pool_run = _PoolRun(worker, self._collection_requested)
+        if not self._submit_run(worker, run, normalized):
+            worker.pool_run = None
+            return False
+        return True
+
+    def _submit_run(self, worker, run, normalized):
         if worker.cache_probe:
             if self._closed or self._paused:
                 return False
             if self._coordinator is not None:
-                return self._coordinator.start_browser_read(worker, int(normalized))
-            self._read_pool.start(worker, int(normalized))
+                return self._coordinator.start_browser_read(run, int(normalized))
+            self._read_pool.start(run, int(normalized))
             return True
         if worker.generation_work and not worker.admission_handoff_connected:
             worker.signals.admission_deferred.connect(self._on_admission_deferred)
@@ -4320,7 +4574,7 @@ class BrowserThumbnailProvider(QObject):
                 self._coordinator is not None and self._coordinator.browser_paused
             ):
                 return False
-            self._xcf_pool.start(worker, int(normalized))
+            self._xcf_pool.start(run, int(normalized))
             return True
         if self._coordinator is not None:
             mapped = {
@@ -4331,9 +4585,9 @@ class BrowserThumbnailProvider(QObject):
                 ThumbnailPriority.BACKGROUND: ImageWorkPriority.BROWSER_PREFETCH,
             }[normalized]
             if worker.generation_work:
-                return self._coordinator.start_browser_generation(worker, mapped)
-            return self._coordinator.start_browser(worker, mapped)
-        self._pool.start(worker, int(normalized))
+                return self._coordinator.start_browser_generation(run, mapped)
+            return self._coordinator.start_browser(run, mapped)
+        self._pool.start(run, int(normalized))
         return True
 
     def _handoff_worker(self, receipt):
@@ -4361,6 +4615,7 @@ class BrowserThumbnailProvider(QObject):
             worker.generation_work = True
             worker.generation_cost = old.generation_cost
             worker.admission_handoff_connected = old.admission_handoff_connected
+            worker.location_epoch = old.location_epoch
             worker.cancelled = old.cancelled
             worker.signals = old.signals
             worker.xcf_lane = old.xcf_lane
@@ -4412,6 +4667,7 @@ class BrowserThumbnailProvider(QObject):
             loader = self._generate_pipeline if old.loader == self._load_pipeline else old.loader
             worker = _ThumbnailWorker(old.item, old.size, old.generation, loader, pending.priority)
             worker.generation_work = True
+            worker.location_epoch = old.location_epoch
             worker.cancelled = old.cancelled
             worker.signals = old.signals
             worker.xcf_handoff_connected = old.xcf_handoff_connected
@@ -4438,6 +4694,7 @@ class BrowserThumbnailProvider(QObject):
             worker.generation_work = old.generation_work
             worker.generation_cost = old.generation_cost
             worker.admission_handoff_connected = old.admission_handoff_connected
+            worker.location_epoch = old.location_epoch
             worker.cancelled = old.cancelled
             worker.signals = old.signals
             worker.xcf_lane = True
@@ -4474,7 +4731,7 @@ class BrowserThumbnailProvider(QObject):
 
     def request_background_read(self, item, size, *, generation):
         """Continue saved-cache acquisition during input without decoding originals."""
-        if self._closed or self._paused or generation != self._generation:
+        if self._closed or self._listing_pending or self._paused or generation != self._generation:
             return "blocked"
         if not self._disk_cache_enabled or self._disk_cache is None:
             return "disk-miss"
@@ -4482,9 +4739,10 @@ class BrowserThumbnailProvider(QObject):
 
     def _request_background(self, item, size, *, generation, disk_only=False):
         """Bounded acquisition; saved-only requests never hand off to generation."""
-        if self._closed or self._paused or generation != self._generation:
+        if self._closed or self._listing_pending or self._paused or generation != self._generation:
             return "blocked"
-        if self._path_key(item.path) in self._changing_paths or self._held_for_recycle(item.path):
+        if (self._path_key(item.path) in self._changing_paths or self._held_for_recycle(item.path)
+                or self._path_key(item.path) in self._snapshot_stale):
             # Skip this row until the quiet-release callback invalidates it;
             # a growing download must not block unrelated background rows.
             return "settled"
@@ -4495,7 +4753,7 @@ class BrowserThumbnailProvider(QObject):
         cache_key = (self._path_key(item.path), token, item.thumbnail_revision)
         if self._has_pending_save_for(item, size, register_waiter=True):
             return "blocked"
-        cached = self._cache.get(cache_key)
+        cached = self._resident(cache_key)
         if cached is not None and self.memory_image_compatible(cached):
             return "settled"
         candidate = self._memory_candidate(cache_key[0], item.thumbnail_revision, size)
@@ -4539,7 +4797,7 @@ class BrowserThumbnailProvider(QObject):
                 return "queued"
         candidate = self._memory_candidate(cache_key[0], item.thumbnail_revision, size)
         adequate = candidate is not None and candidate[1].long_edge >= size.long_edge * .95
-        cached = self._cache.get(cache_key)
+        cached = self._resident(cache_key)
         if (cached is not None and self.memory_image_compatible(cached)) or adequate:
             return "settled"
         return "blocked"
@@ -4577,6 +4835,7 @@ class BrowserThumbnailProvider(QObject):
         with self._save_lock:
             pending = bool(
                 key_matches(self._active_save_key)
+                or any(key_matches(key) for key in self._resident_saves)
                 or any(matches(request) for request in self._save_queue)
                 or any(
                     matches(request)
@@ -4607,6 +4866,7 @@ class BrowserThumbnailProvider(QObject):
         finally:
             if (
                 pending is not None
+                and generation == self._generation and self._revision_current(path, modified_at)
                 and not pending.worker.cancelled.is_set()
                 and loaded.image is not None
                 and not loaded.image.isNull()
@@ -4621,8 +4881,14 @@ class BrowserThumbnailProvider(QObject):
                 )
             ):
                 self._increment_stat("memory_only")
-            if not self._closed and not self._save_enqueue_backpressured:
+            if not self._closed and (not self._save_enqueue_backpressured
+                                     or (key[0], key[1], modified_at) in self._cache):
                 self.work_settled.emit(path, generation, size_token, modified_at, state)
+            if (not self._closed and generation == self._generation and pending is not None
+                    and pending.worker.cancelled.is_set() and not self._revision_current(path, modified_at)):
+                # An interrupted old run occupied the same pending key during
+                # the refresh. Replan only after its completion freed the key.
+                self.scheduling_resumed.emit()
             if self._waiting_generation and not self._closed:
                 QTimer.singleShot(0, self._retry_generation_admission)
 

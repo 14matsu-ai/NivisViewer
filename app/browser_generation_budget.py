@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import os
 from threading import Condition
+from weakref import WeakSet, finalize
 from time import monotonic
 from PIL import Image
 from PySide6.QtCore import QObject, QCoreApplication, QThread, QTimer
@@ -19,12 +20,8 @@ def browser_read_workers():
 
 
 def browser_generation_workers():
-    # Original-image generation mixes native codecs with Python/Qt callbacks.
-    # CPU/2 simultaneous generators contend with GUI publication and Viewer
-    # work even though they use a separate pool. Serialize this background
-    # lane process-wide; saved-thumbnail reads and Viewer decoding keep their
-    # independent parallel lanes. Memory admission still bounds scratch use.
-    return 1
+    # Browser-only width. The shared budget also caps all pools together.
+    return 8
 
 
 class GenerationAdmissionDeferred(Exception):
@@ -43,6 +40,64 @@ class BrowserGenerationBudget:
         self.snapshot_reader = None
         self.max_active = browser_generation_workers()
         self.deferred_count = 0
+        self._viewers = set()
+        self._scrolling = set()
+        self._pools = WeakSet()
+
+    def register_pool(self, pool):
+        with self.condition:
+            self._pools.add(pool)
+            pool.setMaxThreadCount(self._limit())
+
+    def _resize_pools(self, limit):
+        # Qt leaves running jobs alone. Limit queued starts as well as
+        # admission so a second worker doesn't churn through deferred jobs.
+        for pool in tuple(self._pools):
+            try:
+                pool.setMaxThreadCount(limit)
+            except RuntimeError:
+                # The Qt parent can die before the Python wrapper.
+                self._pools.discard(pool)
+
+    def _limit(self):
+        return min(self.max_active, 1 if self._viewers else 2 if self._scrolling else self.max_active)
+
+    def _set_activity(self, owners, token, active):
+        with self.condition:
+            previous = self._limit()
+            if active:
+                owners.add(token)
+            else:
+                owners.discard(token)
+            current = self._limit()
+            if current != previous:
+                self._resize_pools(current)
+                self.condition.notify_all()
+
+    def bind_scroll(self, browser):
+        token = object()
+
+        def update(active):
+            self._set_activity(self._scrolling, token, active)
+
+        done = finalize(browser, update, False)
+        done.atexit = False
+        browser.destroyed.connect(lambda *_: done())
+        return update
+
+    def track_viewer(self, viewer):
+        token = object()
+        self._set_activity(self._viewers, token, True)
+
+        def release():
+            self._set_activity(self._viewers, token, False)
+
+        # Shutdown can finish before Qt destroys the widget. Both paths
+        # and wrapper collection share one idempotent release.
+        done = finalize(viewer, release)
+        done.atexit = False
+        viewer.destroyed.connect(lambda *_: done())
+        return done
 
     @staticmethod
     def estimate(item):
@@ -79,7 +134,7 @@ class BrowserGenerationBudget:
             headroom = min(headroom, max(0, commit - reserve))
         # Keep half of the observed surplus for Viewer, other applications and
         # estimate error. No fixed aggregate scratch ceiling on roomy machines.
-        return self.max_active, headroom // 2
+        return self._limit(), headroom // 2
 
     def _can_admit(self, cost, xcf=False):
         workers, allowance = self._allowance()
@@ -135,6 +190,12 @@ class BrowserGenerationBudget:
         try:
             if cancelled.is_set():
                 raise InterruptedError
+            if reserved and not xcf:
+                # Admission can precede native pool entry. If the cap
+                # fell in between, return the excess slot and requeue.
+                with self.condition:
+                    if self.active - self.xcf_active > self._limit():
+                        raise GenerationAdmissionDeferred(cost)
             yield
         finally:
             self.release(cost, xcf=xcf)

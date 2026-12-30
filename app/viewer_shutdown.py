@@ -141,6 +141,9 @@ class ViewerShutdown:
                 _LOG.info('Viewer shutdown phase complete owner=%x phase=%s elapsed_ms=%.1f',
                           id(window), phase, (monotonic() - self._phase_started) * 1000)
                 self._next_step += 1
+            release = getattr(window, "_release_thumbnail_limit", None)
+            if release is not None:
+                release()
             return True
         finally:
             self._advancing = False

@@ -222,7 +222,7 @@ def test_viewer_reserved_lane_runs_during_browser_generation_and_pause_fences_re
         assert coordinator.start_browser_generation(Job(first, True), ImageWorkPriority.BROWSER_PREFETCH)
         assert coordinator.start_browser_generation(Job(second, True), ImageWorkPriority.BROWSER_PREFETCH)
         assert first.wait(1)
-        assert not second.is_set()  # Heavy generation is serialized.
+        assert second.wait(1)  # Both Browser slots may run before Viewer opens.
         assert coordinator.start_browser_read(Job(saved, False), ImageWorkPriority.BROWSER_VISIBLE)
         assert saved.wait(1)  # Saved thumbnails keep their independent lane.
         assert coordinator.start_viewer(Job(viewer, False), ImageWorkPriority.VIEWER_CURRENT)
@@ -298,6 +298,9 @@ def test_generation_capacity_is_shared_across_providers_and_resumes(tmp_path, qa
             assert release.wait(5)
         return pixels()
 
+    from PySide6.QtCore import QObject
+    viewer = QObject()
+    done = budget.track_viewer(viewer)
     providers = [BrowserThumbnailProvider(loader=loader, disk_cache_enabled=False)
                  for _ in items]
     try:
@@ -313,6 +316,7 @@ def test_generation_capacity_is_shared_across_providers_and_resumes(tmp_path, qa
         assert budget.active == budget.bytes == 0
     finally:
         release.set()
+        done()
         for provider in providers:
             provider.close(5000)
 
@@ -597,7 +601,7 @@ def test_priority_promotion_after_native_pool_becomes_idle(tmp_path, qapp, monke
         provider.close(5000)
 
 
-def test_native_ownership_cap_survives_generation_cancel_until_pool_returns(tmp_path, qapp):
+def test_native_ownership_cap_reclaims_taken_jobs_during_generation_cancel(tmp_path, qapp):
     from shiboken6 import isValid
     item = source(tmp_path / 'image.png')
     entered, release = Event(), Event()
@@ -626,7 +630,10 @@ def test_native_ownership_cap_survives_generation_cancel_until_pool_returns(tmp_
         current = provider.begin_generation()
         provider._collect_owned_workers()
         assert running_worker in provider._owned_workers and isValid(running_worker)
-        assert len(provider._owned_workers) == 256
+        # The 255 queued submissions were taken back from Qt. Only the
+        # running submission must remain owned through native return.
+        assert provider._owned_workers == {running_worker}
+        assert isValid(running_worker.pool_run)
         assert provider.pending_count == 0
         release.set()
         assert provider.wait_for_done(5000)

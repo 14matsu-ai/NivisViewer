@@ -41,6 +41,7 @@ from .browser_pointer_controller import (
 from .browser_wheel_scroll import BrowserWheelScrollAccumulator
 from .browser_thumbnail_grid import arrange_thumbnail_grid
 from .drag_drop import (
+    DragPaths,
     FileDragController,
     is_internal_path_mime,
     paths_from_mime_data,
@@ -132,6 +133,7 @@ class ExplorerListView(QListView):
         self._folder_gesture_right_button_down = False
         self._suppress_folder_gesture_context_menu = False
         self._wheel_scroll = BrowserWheelScrollAccumulator()
+        self.drag_paths = DragPaths()
         self._item_tooltips = ItemTooltipController(self)
         self.setAcceptDrops(True)
         self.viewport().setAcceptDrops(True)
@@ -787,7 +789,7 @@ class ExplorerListView(QListView):
         return QModelIndex()
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # type: ignore[override]
-        if paths_from_mime_data(event.mimeData()):
+        if self.drag_paths.hover(event.mimeData(), entering=True):
             self._drop_in_progress = True
             index = self.indexAt(event.position().toPoint())
             self._set_drop_hover_index(index)
@@ -800,7 +802,7 @@ class ExplorerListView(QListView):
         event.ignore()
 
     def dragMoveEvent(self, event) -> None:  # type: ignore[override]
-        if paths_from_mime_data(event.mimeData()):
+        if self.drag_paths.hover(event.mimeData()):
             index = self.indexAt(event.position().toPoint())
             self._set_drop_hover_index(index)
             if self._accept_path_drop(event, index) is None:
@@ -810,11 +812,13 @@ class ExplorerListView(QListView):
         event.ignore()
 
     def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:  # type: ignore[override]
+        self.drag_paths.clear()
         self._drop_in_progress = False
         self._clear_drop_hover()
         event.accept()
 
     def dropEvent(self, event: QDropEvent) -> None:  # type: ignore[override]
+        self.drag_paths.clear()
         paths = paths_from_mime_data(event.mimeData())
         self._drop_in_progress = False
         index: QModelIndex = self.indexAt(event.position().toPoint())
@@ -1020,6 +1024,7 @@ class PathDropTreeView(QTreeView):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.pointer_controller = FolderTreePointerController()
+        self.drag_paths = DragPaths()
         self._item_tooltips = ItemTooltipController(self)
         self._drop_hover_index = QModelIndex()
         self._shift_favorite_drop_enabled = False
@@ -1060,13 +1065,13 @@ class PathDropTreeView(QTreeView):
             return False
         resolver = self.shift_favorite_candidate_resolver
         return not callable(resolver) or bool(
-            resolver(paths_from_mime_data(event.mimeData()), event.source())
+            resolver(self.drag_paths.resolve(event.mimeData()), event.source())
         )
 
     def _sidebar_add_candidate(self, event) -> bool:
         resolver = self.sidebar_add_candidate_resolver
         return callable(resolver) and bool(resolver(
-            paths_from_mime_data(event.mimeData()), event.modifiers(), event.source(),
+            self.drag_paths.resolve(event.mimeData()), event.modifiers(), event.source(),
         ))
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
@@ -1141,13 +1146,13 @@ class PathDropTreeView(QTreeView):
         super().focusOutEvent(event)
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # type: ignore[override]
-        if paths_from_mime_data(event.mimeData()):
+        if self.drag_paths.hover(event.mimeData(), entering=True):
             self._accept_tree_drop(event)
         else:
             event.ignore()
 
     def dragMoveEvent(self, event) -> None:  # type: ignore[override]
-        if paths_from_mime_data(event.mimeData()):
+        if self.drag_paths.hover(event.mimeData()):
             self._drop_hover_index = self.indexAt(event.position().toPoint())
             self.viewport().update()
             self._accept_tree_drop(event)
@@ -1156,10 +1161,12 @@ class PathDropTreeView(QTreeView):
             event.ignore()
 
     def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:  # type: ignore[override]
+        self.drag_paths.clear()
         self._clear_drop_hover()
         event.accept()
 
     def dropEvent(self, event: QDropEvent) -> None:  # type: ignore[override]
+        self.drag_paths.clear()
         paths = paths_from_mime_data(event.mimeData())
         index = self.indexAt(event.position().toPoint())
         self._clear_drop_hover()
