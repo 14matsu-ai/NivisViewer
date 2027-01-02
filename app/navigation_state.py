@@ -34,6 +34,7 @@ class AdjacentSearchContext:
     fence: BookOpenFence | None = None
     snapshot: AdjacentBookBrowserSnapshot | None = None
     attempted_paths: frozenset[str] = frozenset()
+    explicit_book: bool = False
     window_id: int = field(init=False)
 
     def __post_init__(self) -> None:
@@ -59,6 +60,7 @@ class PendingSideNavigation:
     snapshot: AdjacentBookBrowserSnapshot | None
     direction: int
     attempted_paths: frozenset[str]
+    explicit_book: bool = False
 
 
 class NavigationState:

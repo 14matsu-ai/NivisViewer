@@ -28,6 +28,7 @@ from .file_operation_artifact import (
     FileOperationArtifactPolicy,
 )
 from .windows_filename import generate_copy_name, validate_windows_filename
+from .recycle_feedback import changed_source
 from .windows_recycle_bin import RecycleBinAdapter, WindowsRecycleBin
 from .windows_file_operations import MoveBatch, ShellMoveResult
 
@@ -663,7 +664,7 @@ class FileOperationService:
 
     def _source_changed(self, path: str, operation: FileOperationKind) -> FileOperationItemResult:
         return self._failure(path, None, FileOperationErrorCode.IO_ERROR,
-                             tr('操作前に元項目が変更されました'), operation=operation)
+                             changed_source() if operation is FileOperationKind.RECYCLE else tr('操作前に元項目が変更されました'), operation=operation)
 
     def _execute_shell_move(self, request, cancelled, progress):
         sources = request.planned_sources

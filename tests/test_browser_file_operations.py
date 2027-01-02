@@ -512,41 +512,21 @@ def test_folder_context_menu_rating_action_is_enabled(
     source.mkdir(parents=True)
     window, coordinator = make_window(tmp_path, qapp, folder)
     select_paths(window, [source])
-    rating_actions: list[object] = []
-
-    class FakeAction:
-        def __init__(self, text: str) -> None:
-            self.text = text
-            self.enabled = True
-
-        def setEnabled(self, enabled: bool) -> None:
-            self.enabled = enabled
+    rating_actions = []
 
     class FakeMenu(QMenu):
-        def __init__(self, _parent=None, *, rating_menu: bool = False) -> None:
-            super().__init__(_parent)
-            self.rating_menu = rating_menu
-
-        def addAction(self, text: str):
-            action = FakeAction(text)
-            if self.rating_menu:
-                rating_actions.append(action)
-            return action
-
-        def addSeparator(self) -> None:
-            pass
-
-        def addMenu(self, _text: str):
-            return FakeMenu(rating_menu=True)
-
+        # Keep real menu-owned QActions for the queued folder-cover probe.
+        # Only intercept the blocking exec and inspect the actual submenu.
         def exec(self, _position):
+            rating = next(action.menu() for action in self.actions() if action.text() == "レート")
+            rating_actions.extend(rating.actions())
             return None
 
     monkeypatch.setattr("app.browser_window.QMenu", FakeMenu)
     index = window.item_model.index(window.item_model.row_for_path(source), 0)
     window._show_context_menu(window.list_view.visualRect(index).center())
 
-    assert [action.text for action in rating_actions] == [
+    assert [action.text() for action in rating_actions] == [
         "なし",
         "★",
         "★★",
@@ -554,7 +534,7 @@ def test_folder_context_menu_rating_action_is_enabled(
         "★★★★",
         "★★★★★",
     ]
-    assert all(action.enabled for action in rating_actions)
+    assert all(action.isEnabled() for action in rating_actions)
     close_window(window, coordinator, qapp)
 
 

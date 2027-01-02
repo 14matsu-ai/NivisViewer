@@ -220,8 +220,10 @@ def test_fullscreen_escape_magnifier_and_doubleclick(book, qapp):
     key(window, Qt.Key.Key_Z)
     assert not window.viewer.magnifier_active and not window.viewer.magnifier_selecting
     QTest.mouseDClick(window.viewer, Qt.MouseButton.LeftButton, pos=window.viewer.rect().center())
+    QTest.mouseRelease(window.viewer, Qt.MouseButton.LeftButton, pos=window.viewer.rect().center())
     assert window.fullscreen_chrome.fullscreen
     QTest.mouseDClick(window.viewer, Qt.MouseButton.LeftButton, pos=window.viewer.rect().center())
+    QTest.mouseRelease(window.viewer, Qt.MouseButton.LeftButton, pos=window.viewer.rect().center())
     assert not window.fullscreen_chrome.fullscreen
 
 

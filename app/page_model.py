@@ -167,6 +167,11 @@ class PageModel:
         treat_square_image_as_single: bool | None = None,
         square_image_tolerance_percent: int | None = None,
     ) -> None:
+        if ((single_first_page is not None and single_first_page != self.single_first_page)
+                or (treat_wide_image_as_single is not None and treat_wide_image_as_single != self.treat_wide_image_as_single)
+                or (treat_square_image_as_single is not None and treat_square_image_as_single != self.treat_square_image_as_single)
+                or (square_image_tolerance_percent is not None and square_image_tolerance_percent != self.square_image_tolerance_percent)):
+            self._sliding_spread = False
         if view_mode is not None:
             self.view_mode = view_mode
         if reading_direction is not None:
@@ -179,9 +184,11 @@ class PageModel:
             self.treat_square_image_as_single = treat_square_image_as_single
         if square_image_tolerance_percent is not None:
             self.square_image_tolerance_percent = max(0, min(30, int(square_image_tolerance_percent)))
-        self._sliding_spread = False
+        # A raw one-page shift stays anchored across single/spread changes.
+        # Source changes and ordinary page moves reset this flag themselves.
         self._rebuild_spread_boundaries()
-        self.current_index = self.spread_start_for_index(self.focused_index)
+        self.current_index = (self.focused_index if self._sliding_spread
+                              else self.spread_start_for_index(self.focused_index))
 
     def image_id_at(self, index: int) -> str | None:
         if 0 <= index < self.total_pages:

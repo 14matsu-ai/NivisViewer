@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .i18n import tr
+from .recycle_feedback import recycle_summary
 
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -77,6 +78,7 @@ class FileOperationPanel(QWidget):
         self._result_requires_acknowledgement = False
         self._pending_result_details: list[str] = []
         self.summary_label = QLabel("", self)
+        self.summary_label.setWordWrap(True)
         self.detail_label = QLabel("", self)
         self.queue_label = QLabel("", self)
         self.item_progress = QProgressBar(self)
@@ -331,7 +333,8 @@ class FileOperationPanel(QWidget):
             self.details_button.setText(tr('詳細'))
             self.cancel_button.setText(tr('キャンセル'))
         if result.cancelled:
-            summary = tr('キャンセルしました')
+            summary = (recycle_summary(result) if result.operation == "recycle" and failures
+                       else tr('キャンセルしました'))
             if result.metadata_sync_warnings:
                 summary += tr('（メタデータ同期の確認が必要です）')
             self.summary_label.setText(summary)
@@ -341,6 +344,8 @@ class FileOperationPanel(QWidget):
             summary = (
                 tr('完了: 成功 {p0} / スキップ {p1} / 失敗 {p2}', p0=sum(item.success for item in items), p1=skipped, p2=max(0, failures - skipped))
             )
+            if result.operation == "recycle":
+                summary = recycle_summary(result)
             if source_remaining:
                 summary += tr('（元項目残留 {p0}）', p0=source_remaining)
             self.summary_label.setText(summary)

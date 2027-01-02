@@ -190,6 +190,7 @@ from .adjacent_book_search import (
     AdjacentBookSnapshotEntry,
     path_key as adjacent_path_key,
 )
+from .recycle_feedback import recycle_summary
 from .bookmark_model import BookmarkModel
 from .config_manager import ConfigManager
 from .destination_history import DestinationHistoryStore
@@ -1872,6 +1873,7 @@ class BrowserWindow(QMainWindow):
         pending.committed = True
         if not self._same_path(previous_path, pending.path):
             self._transient_folder_sort = None
+        self.list_view.cancel_interaction(restore_selection=False)
         self.current_path = pending.path
         self._set_effective_browser_sort(self._browser_sort_policy_for_path(pending.path))
         self._sync_browser_controls()
@@ -4378,7 +4380,11 @@ class BrowserWindow(QMainWindow):
             for item in result.items
         )
         failure_count += root_cleanup_failures
-        if result.cancelled:
+        if result.operation is FileOperationKind.RECYCLE and failure_count:
+            completion_message = recycle_summary(result)
+            if self.file_operation_coordinator.queue is None and not result.cancelled:
+                QMessageBox.warning(self, tr('ファイル操作の一部を完了できませんでした'), completion_message)
+        elif result.cancelled:
             completion_message = (
                 tr('{p0}をキャンセルしました', p0=self._operation_label(result.operation))
             )
@@ -5380,12 +5386,13 @@ class BrowserWindow(QMainWindow):
                 min(200, int(changed["mouse_gesture_min_distance"])),
             )
         if {
-            "browser_folder_gestures_enabled",
+            "browser_folder_gestures_enabled", "browser_right_drag_selection",
             "mouse_gesture_show_trail",
             "mouse_gesture_min_distance",
         }.intersection(changed):
             self.list_view.set_folder_gesture_options(
                 enabled=self.browser_folder_gestures_enabled,
+                right_select=bool(self.settings.get("browser_right_drag_selection", False)),
                 show_trail=self.mouse_gesture_show_trail,
                 min_distance=self.mouse_gesture_min_distance,
             )
@@ -7808,6 +7815,10 @@ class BrowserWindow(QMainWindow):
                 and event.button()
                 in (Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton)
             ):
+                self._rating_press = None
+                if (event.button() == Qt.MouseButton.LeftButton
+                        and event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+                    return False
                 hit = self._rating_hit(event.position().toPoint())
                 if hit is not None:
                     item, rating = hit
@@ -7972,6 +7983,7 @@ class BrowserWindow(QMainWindow):
             availability_service=self.path_availability_service,
         )
         self.favorite_view = ExplorerListView(self)
+        self.favorite_view.shift_select_from_item = False
         self.favorite_view.setObjectName("folder_favorite_view")
         self.favorite_view.setModel(self.folder_bookmark_model)
         self.favorite_view.set_drop_hover_enabled(True)
@@ -8100,6 +8112,7 @@ class BrowserWindow(QMainWindow):
         self.list_view.setModel(self.item_model)
         self.list_view.set_folder_gesture_options(
             enabled=self.browser_folder_gestures_enabled,
+            right_select=bool(self.settings.get("browser_right_drag_selection", False)),
             show_trail=self.mouse_gesture_show_trail,
             min_distance=self.mouse_gesture_min_distance,
         )
@@ -10465,7 +10478,7 @@ class BrowserWindow(QMainWindow):
             self._show_temporary_status(tr('{p0}件をお気に入りへ追加しました', p0=added))
 
     def _show_context_menu(self, position: QPoint, *, keyboard: bool = False) -> None:
-        if self.list_view.consume_folder_gesture_context_menu_suppression():
+        if self.list_view.consume_folder_gesture_context_menu_suppression() and not keyboard:
             return
         index = self.list_view.currentIndex() if keyboard else self.list_view.indexAt(position)
         item = self.item_model.item_at(index)

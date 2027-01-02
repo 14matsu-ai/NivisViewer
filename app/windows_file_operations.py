@@ -289,7 +289,14 @@ class RecycleOnly:
             volume.argtypes, volume.restype = [W.LPCWSTR, W.LPWSTR, W.DWORD], W.BOOL
             drive_type = C.windll.kernel32.GetDriveTypeW
             drive_type.argtypes, drive_type.restype = [W.LPCWSTR], W.UINT
-            if not volume(path, root, len(root)) or drive_type(root.value) != 3 or MoveBatch.key(path) == MoveBatch.key(root.value):
+            if not volume(path, root, len(root)):
+                raise C.WinError()
+            kind = drive_type(root.value)
+            if kind == 4:
+                raise OSError('recycle_network')
+            if kind in (0, 1):
+                raise OSError('volume_unknown')
+            if kind != 3 or MoveBatch.key(path) == MoveBatch.key(root.value):
                 raise OSError('recycle_not_supported')  # fixed local volumes only; never recycle a volume root
             item = _shell_item(path)
             owned.callback(_release, item)

@@ -1832,3 +1832,14 @@ ENGLISH.update({
     "画像フィルター: {p0}": "Image filter: {p0}",
     "1～9＋Fで画像フィルターを適用し、0＋Fで解除します。キーの順序はどちらでも使えます。": "Press 1–9 + F to apply a preset or 0 + F to clear it. Either key can be held first.",
 })
+
+ENGLISH.update({
+    "右ドラッグで範囲選択（両方オフで無効）": "Right-drag to select a range (turn both options off to disable)",
+    "対象が変わったか確認できません。更新して選び直してください。": "The item changed or could not be verified. Refresh and select it again.",
+    "ネットワーク上の項目は対象外です。保存場所を確認してください。": "Network locations are unsupported. Check the file location.",
+    "固定ドライブ内の項目のみ対応します。保存場所を確認してください。": "Only items on local fixed drives are supported. Check the location.",
+    "使用中です。対象を開いているアプリを閉じてください。": "In use. Close the app using this item.",
+    "アクセスが拒否されました。アクセス権を確認してください。": "Access denied. Check your permissions.",
+    "移動を確認できません。元の場所とごみ箱を確認してください。": "Move unconfirmed. Check the original location and Recycle Bin.",
+    "保存場所とごみ箱の設定・空き容量を確認してください。": "Check the location, Recycle Bin settings and free space."
+})

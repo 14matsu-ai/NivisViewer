@@ -69,6 +69,7 @@ from .config_manager import (
     SLIDESHOW_INTERVAL_MIN_MS,
     ConfigManager,
 )
+from .recycle_feedback import changed_source, recycle_summary
 from .drag_drop import DragPaths, FolderDropProbe
 from .external_drop_open import ExternalDropOpenController
 from .fullscreen_chrome import FullscreenChromeController
@@ -870,7 +871,8 @@ class ViewerWindow(QMainWindow):
             return
         (path, identity), = captured
         if identity is None:
-            self.statusBar().showMessage(tr('ごみ箱への移動: 成功{p0}件、失敗{p1}件', p0=0, p1=1), 5000)
+            message = tr('ごみ箱への移動: 成功{p0}件、失敗{p1}件', p0=0, p1=1) + ' ' + changed_source()
+            self._show_recycle_failure(message)
             return
         if not bool(self.config.get("viewer_delete_skip_confirmation", False)):
             default = (QMessageBox.StandardButton.Yes
@@ -894,7 +896,12 @@ class ViewerWindow(QMainWindow):
         )
         if not self.file_operation_coordinator.execute(request):
             self._pending_viewer_delete = None
-            self.statusBar().showMessage(tr('ごみ箱へ移動できません'), 5000)
+            self._show_recycle_failure(tr('ごみ箱へ移動できません'))
+
+    def _show_recycle_failure(self, message: str) -> None:
+        self._set_status_override(message, 10000)
+        if self._is_fullscreen_mode():
+            self.viewer.show_filter_notice(message, 10000)
 
     def _on_recycle_paths_changed(self, changed: frozenset[str]) -> None:
         if self._shutdown_prepared:
@@ -945,9 +952,8 @@ class ViewerWindow(QMainWindow):
                 or self._opened_path != pending.opened_path):
             return
         if not removed:
-            message = tr('ごみ箱への移動: 成功{p0}件、失敗{p1}件',
-                         p0=len(result.successes), p1=len(result.failures))
-            self.statusBar().showMessage(message, 5000)
+            message = recycle_summary(result)
+            self._show_recycle_failure(message)
             return
         source = self.book_session.source
         if not isinstance(source, FolderImageSource):
@@ -1515,6 +1521,7 @@ class ViewerWindow(QMainWindow):
             lambda _checked=False: self.dispatch_command(commands.TOGGLE_FULLSCREEN)
         )
         view_menu.addAction(fullscreen_action)
+        self.addAction(fullscreen_action)
         self.hide_ui_fullscreen_action = QAction(tr('全画面時にUIを隠す'), self, checkable=True)
         self.hide_ui_fullscreen_action.triggered.connect(self.set_hide_ui_in_fullscreen)
         view_menu.addAction(self.hide_ui_fullscreen_action)
@@ -1693,6 +1700,8 @@ class ViewerWindow(QMainWindow):
         move_menu.addAction(first_action)
         move_menu.addAction(last_action)
         move_menu.addSeparator()
+        self.addAction(next_book_action)
+        self.addAction(previous_book_action)
         move_menu.addAction(next_book_action)
         move_menu.addAction(previous_book_action)
 
@@ -3566,6 +3575,7 @@ class ViewerWindow(QMainWindow):
         direction: int,
         *,
         require_browser_snapshot: bool = False,
+        explicit_book: bool = True,
     ) -> str | None:
         if self._adjacent_book_handler is None:
             self._set_status_override(tr('移動できる書庫がありません'), 2500)
@@ -3590,6 +3600,8 @@ class ViewerWindow(QMainWindow):
                 self,
                 direction,
                 require_browser_snapshot,
+                **({"explicit_book": True} if explicit_book and not require_browser_snapshot and any(
+                    p.name == "explicit_book" for p in parameters) else {}),
             )
             if accepts_snapshot_requirement
             else self._adjacent_book_handler(self, direction)
@@ -7963,7 +7975,7 @@ class ViewerWindow(QMainWindow):
         ):
             self._slideshow_waiting_for_next = True
             self.slideshow_timer.stop()
-            result = self._open_adjacent_book(1)
+            result = self._open_adjacent_book(1, explicit_book=False)
             if result not in {"searching", "opened"} and self._slideshow_waiting_for_next:
                 self.complete_adjacent_book_search(1, result or "unavailable")
             self._sync_actions()
@@ -7987,7 +7999,7 @@ class ViewerWindow(QMainWindow):
             return
         moved = self.page_navigation.next_display_unit(input_kind=input_kind)
         if not moved and self.auto_open_adjacent_book:
-            self.open_next_book()
+            self._open_adjacent_book(1, explicit_book=False)
 
     def previous_page(
         self,
@@ -7998,7 +8010,7 @@ class ViewerWindow(QMainWindow):
             return
         moved = self.page_navigation.previous_display_unit(input_kind=input_kind)
         if not moved and self.auto_open_adjacent_book:
-            self.open_previous_book()
+            self._open_adjacent_book(-1, explicit_book=False)
 
     def next_page_or_scroll(
         self,

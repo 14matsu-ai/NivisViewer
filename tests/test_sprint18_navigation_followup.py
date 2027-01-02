@@ -273,7 +273,9 @@ def test_one_page_return_pairs_cover_without_changing_canonical_units(direction)
     model.update_options(view_mode="single")
     assert _indexes(model) == [0]
     model.update_options(view_mode="spread")
-    assert _indexes(model) == [0]
+    # Preserve the manual pair without changing the canonical cover.
+    assert _indexes(model) == [0, 1]
+    assert model.spread_at(0).is_single
     model.next()
     model.previous_single()
     model.set_source(_MemorySource([(80, 120)] * 4))

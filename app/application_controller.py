@@ -74,6 +74,7 @@ from .navigation_state import (
     NavigationState, AdjacentSearchContext, BookOpenFence,
     PendingSideNavigation, SideNavigationAnchor,
 )
+from .recycle_feedback import recycle_summary
 from .viewer_window import ViewerWindow
 from .viewer_memory_policy import read_physical_memory_snapshot
 
@@ -544,6 +545,7 @@ class ApplicationController(QObject):
         window: object,
         direction: int,
         require_browser_snapshot: bool = False,
+        *, explicit_book: bool = False,
     ) -> str:
         if self._shutdown:
             return "unavailable"
@@ -551,6 +553,23 @@ class ApplicationController(QObject):
             return "unavailable"
         browser_snapshot = window.browser_navigation_snapshot
         snapshot_current = window.browser_navigation_path
+        if explicit_book:
+            source = window.book_session.source
+            if source is None or window._shutdown_prepared:
+                return "unavailable"
+            current = source.source_path
+            parent = Path(current).parent
+            if (browser_snapshot is not None and
+                    adjacent_path_key(browser_snapshot.parent_folder) != adjacent_path_key(parent)):
+                browser_snapshot = None
+            browser = self.get_browser_window()
+            if (browser is not None and browser.current_path is not None
+                    and adjacent_path_key(browser.current_path) == adjacent_path_key(parent)):
+                refreshed = browser.adjacent_book_snapshot(parent)
+                if refreshed is not None and refreshed.contains_viewer_path(current):
+                    browser_snapshot = refreshed
+            return self._search_side_folder(window, current, direction,
+                                            snapshot=browser_snapshot, explicit_book=True)
         if browser_snapshot is not None and snapshot_current:
             status, candidate = browser_snapshot.adjacent_viewer_path(
                 snapshot_current,
@@ -655,7 +674,7 @@ class ApplicationController(QObject):
         self, window: ViewerWindow, candidate: str,
         snapshot: AdjacentBookBrowserSnapshot | None,
         *, direction: int = 1,
-        attempted_paths: frozenset[str] = frozenset(),
+        attempted_paths: frozenset[str] = frozenset(), explicit_book: bool = False,
     ) -> str:
         self._side_folder_pending.pop(id(window), None)
         self._cancel_adjacent_search(window, clear_status=True)
@@ -665,14 +684,14 @@ class ApplicationController(QObject):
         # additional request fence if a folder becomes empty after probing.
         self._side_folder_pending[id(window)] = PendingSideNavigation(
             window.book_session._open_generation, candidate, snapshot, direction,
-            attempted_paths | {adjacent_path_key(candidate)},
+            attempted_paths | {adjacent_path_key(candidate)}, explicit_book,
         )
         return "opening"
 
     def _search_side_folder(
         self, window: ViewerWindow, current: str | Path, direction: int,
         *, snapshot: AdjacentBookBrowserSnapshot | None = None,
-        attempted_paths: frozenset[str] | None = None,
+        attempted_paths: frozenset[str] | None = None, explicit_book: bool = False,
     ) -> str:
         current = lexical_absolute(current)
         if attempted_paths is None:
@@ -710,7 +729,7 @@ class ApplicationController(QObject):
         fence = BookOpenFence.capture(window.book_session)
         self._navigation.register(request.request_id, AdjacentSearchContext(
             weakref.ref(window), request.generation, request.direction,
-            adjacent_path_key(source.source_path), "viewer_folder", fence, snapshot, attempted_paths,
+            adjacent_path_key(source.source_path), "viewer_folder", fence, snapshot, attempted_paths, explicit_book,
         ))
         window.show_adjacent_book_searching(request.direction)
         if not self.adjacent_book_search.search(request):
@@ -735,14 +754,14 @@ class ApplicationController(QObject):
         if (
             self._shutdown or window not in self._viewer_windows or window._shutdown_prepared
             or pending.open_generation != window.book_session._open_generation
-            or not bool(self.settings.get("mouse_side_buttons_folder_navigation", False))
+            or (not pending.explicit_book and not self.settings.get("mouse_side_buttons_folder_navigation", False))
             or (not success and (result.cancelled or result.code != "no_images"))
         ):
             return
         candidate, snapshot = pending.candidate, pending.snapshot
         if not success:
             self._search_side_folder(window, candidate, pending.direction, snapshot=snapshot,
-                                     attempted_paths=pending.attempted_paths)
+                                     attempted_paths=pending.attempted_paths, explicit_book=pending.explicit_book)
             return
         self._side_folder_contexts[id(window)] = SideNavigationAnchor(
             candidate, snapshot, window.book_session.generation, id(window.book_session.source),
@@ -1581,10 +1600,9 @@ class ApplicationController(QObject):
         if browser is None and getattr(result, 'operation', None) is FileOperationKind.RECYCLE:
             viewer = self.get_active_viewer()
             if viewer is not None:
-                viewer.statusBar().showMessage(tr(
-                    'ごみ箱への移動: 成功{p0}件、失敗{p1}件',
-                    p0=len(result.successes), p1=len(result.failures),
-                ), 5000)
+                message = recycle_summary(result)
+                if viewer.status.currentMessage() != message:
+                    viewer.status.showMessage(message, 10000)
         if browser is not None and (
             browser._close_after_operation or browser._close_after_cancel
         ):
@@ -1842,7 +1860,7 @@ class ApplicationController(QObject):
             if operation == "viewer_folder":
                 source = window.book_session.source
                 if (window._shutdown_prepared
-                        or not bool(self.settings.get("mouse_side_buttons_folder_navigation", False))
+                        or (not context.explicit_book and not self.settings.get("mouse_side_buttons_folder_navigation", False))
                         or source is None
                         or context.fence is None
                         or not context.fence.matches(window.book_session)):
@@ -1869,6 +1887,7 @@ class ApplicationController(QObject):
                 opened = self._open_side_folder_candidate(
                     window, result.candidate_path, context.snapshot, direction=direction,
                     attempted_paths=context.attempted_paths,
+                    **({"explicit_book": True} if context.explicit_book else {}),
                 )
                 window.complete_adjacent_book_search(direction, "opened" if opened == "opening" else "error")
                 return
@@ -1904,7 +1923,7 @@ class ApplicationController(QObject):
             for window in tuple(self._viewer_windows):
                 request_id = self._adjacent_request_by_window.get(id(window))
                 context = self._adjacent_context.get(request_id)
-                if context is not None and context.operation == "viewer_folder":
+                if context is not None and context.operation == "viewer_folder" and not context.explicit_book:
                     self._cancel_adjacent_search(window, clear_status=True)
         preparation = getattr(self, "book_preparation", None)
         if preparation is not None:

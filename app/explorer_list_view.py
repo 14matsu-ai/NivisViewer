@@ -120,6 +120,8 @@ class ExplorerListView(QListView):
         self.drop_action_resolver = None
         self._notify_after_next_paint = False
         self.browser_folder_gestures_enabled = True
+        self.shift_select_from_item = True
+        self._right_select = self._right_pressed = False
         self.mouse_gesture_show_trail = True
         self.mouse_gesture_min_distance = 36
         self._folder_gesture_recognizer = MouseGestureRecognizer(
@@ -454,11 +456,15 @@ class ExplorerListView(QListView):
             )
             event.accept()
             return
-        if event.button() != Qt.MouseButton.LeftButton:
+        self._right_pressed = self._right_select and event.button() == Qt.MouseButton.RightButton
+        if self._right_pressed:
+            self._suppress_folder_gesture_context_menu = False
+        elif event.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
             return
         index = self.indexAt(event.position().toPoint())
         path = self._path_for_index(index)
+        self._band_scroll = self.verticalScrollBar().value()
         selected_paths = self._selected_paths()
         current_path = self._path_for_index(self.currentIndex())
         self.pointer_controller.begin(
@@ -474,7 +480,7 @@ class ExplorerListView(QListView):
         )
         self._drag_started = False
         self._hide_rubber_band()
-        if path is not None:
+        if path is not None and not self._right_pressed:
             self.itemPressCaptured.emit(path)
         event.accept()
 
@@ -489,6 +495,12 @@ class ExplorerListView(QListView):
             if self.mouse_gesture_show_trail:
                 self._folder_gesture_trail.append(point)
                 self.viewport().update()
+            event.accept()
+            return
+        if self._right_pressed or self._shift_band_requested():
+            button = Qt.MouseButton.RightButton if self._right_pressed else Qt.MouseButton.LeftButton
+            if event.buttons() & button:
+                self._move_band(event.position().toPoint())
             event.accept()
             return
         if not event.buttons() & Qt.MouseButton.LeftButton:
@@ -509,15 +521,6 @@ class ExplorerListView(QListView):
             # sequence cancelled so a late release can never become a click.
             self.pointer_controller.cancel()
             return
-        if self.pointer_controller.begin_rubber_band():
-            self._rubber_band.show()
-        if (
-            self.pointer_controller.state
-            is BrowserPointerState.RUBBER_BAND_SELECTING
-        ):
-            self._update_rubber_band(position)
-            event.accept()
-            return
         if (
             self.pointer_controller.state
             is BrowserPointerState.PRESSED_ON_EMPTY
@@ -526,7 +529,33 @@ class ExplorerListView(QListView):
             self.pointer_controller.cancel()
         event.accept()
 
+    def _shift_band_requested(self) -> bool:
+        pointer = self.pointer_controller
+        return (pointer.shift_rubber_band and (self.shift_select_from_item or pointer.press_row < 0)
+                and pointer.state is not BrowserPointerState.CANCELLED)
+
+    def _move_band(self, point: QPoint, *, commit: bool = False) -> None:
+        pointer = self.pointer_controller
+        if pointer.exceeded_drag_distance(point, QApplication.startDragDistance()):
+            if pointer.begin_rubber_band(right_drag=self._right_pressed):
+                if self._right_pressed:
+                    self._suppress_folder_gesture_context_menu = True
+                self._rubber_band.show()
+        if pointer.state is BrowserPointerState.RUBBER_BAND_SELECTING:
+            self._update_rubber_band(point, commit=commit)
+
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        if self._right_pressed and event.button() == Qt.MouseButton.RightButton:
+            self._move_band(event.position().toPoint(), commit=True)
+            self._right_pressed = False
+            self._hide_rubber_band()
+            self.pointer_controller.reset()
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.RightButton and self._right_select:
+            # A cancelled drag may still deliver its physical release.
+            event.accept()
+            return
         if (
             event.button() == Qt.MouseButton.RightButton
             and self._folder_gesture_right_button_down
@@ -546,6 +575,8 @@ class ExplorerListView(QListView):
         if event.button() != Qt.MouseButton.LeftButton:
             super().mouseReleaseEvent(event)
             return
+        if self._shift_band_requested():
+            self._move_band(event.position().toPoint(), commit=True)
         state = self.pointer_controller.state
         press = self.pointer_controller.press
         release_index = self.indexAt(event.position().toPoint())
@@ -562,8 +593,6 @@ class ExplorerListView(QListView):
                 self.clearSelection()
                 self.setCurrentIndex(QModelIndex())
                 self._selection_anchor_path = None
-        elif state is BrowserPointerState.RUBBER_BAND_SELECTING:
-            self._update_rubber_band(event.position().toPoint())
         self._hide_rubber_band()
         self.pointer_controller.reset()
         self._drag_started = False
@@ -592,6 +621,8 @@ class ExplorerListView(QListView):
         event.accept()
 
     def focusOutEvent(self, event: QFocusEvent) -> None:  # type: ignore[override]
+        if self._right_pressed or self._shift_band_requested():
+            self.cancel_interaction()
         self._cancel_folder_gesture()
         self._hide_rubber_band()
         self.pointer_controller.reset()
@@ -705,29 +736,55 @@ class ExplorerListView(QListView):
             self._selection_anchor_path = press.path
         return paths
 
-    def _update_rubber_band(self, position: QPoint) -> None:
+    def _update_rubber_band(self, position: QPoint, *, commit: bool = False) -> None:
         press = self.pointer_controller.press
         model = self.model()
         if press is None or model is None:
             return
-        rectangle = QRect(press.position, position).normalized()
+        origin = QPoint(press.position)
+        origin.setY(origin.y() + self._band_scroll - self.verticalScrollBar().value())
+        rectangle = QRect(origin, position).normalized()
         self._rubber_band.setGeometry(rectangle)
+        hits = [
+            row for row in self._rubber_band_candidate_rows(rectangle)
+            if self.visualRect(model.index(row, 0)).intersects(rectangle)
+        ]
+        additive = press.modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+        rows = set(hits)
+        if not self._right_pressed or additive:
+            rows.update(self._snapshot_rows(press.selection_snapshot))
+        self._select_band_rows(rows)
+        if commit:
+            # Prefer the endpoint, then the nearest hit when releasing in a gap.
+            index = self.indexAt(position)
+            if hits and index.row() not in hits:
+                row = min(hits, key=lambda r: (
+                    self.visualRect(model.index(r, 0)).center() - position
+                ).manhattanLength())
+                index = model.index(row, 0)
+            elif not hits:
+                index = self._index_for_path(press.current_path)
+                if index.row() not in rows:
+                    index = model.index(min(rows), 0) if rows else QModelIndex()
+            self._selection_anchor_path = self._path_for_index(index)
+            self.selectionModel().setCurrentIndex(index, QItemSelectionModel.SelectionFlag.NoUpdate)
+
+    def _snapshot_rows(self, paths: tuple[str, ...]) -> set[int]:
+        return {index.row() for path in paths if (index := self._index_for_path(path)).isValid()}
+
+    def _select_band_rows(self, rows: set[int]) -> None:
         selection = self.selectionModel()
-        selection.clearSelection()
-        for path in press.selection_snapshot:
-            index = self._index_for_path(path)
-            if index.isValid():
-                selection.select(
-                    index,
-                    QItemSelectionModel.SelectionFlag.Select,
-                )
-        for row in self._rubber_band_candidate_rows(rectangle):
-            index = model.index(row, 0)
-            if self.visualRect(index).intersects(rectangle):
-                selection.select(
-                    index,
-                    QItemSelectionModel.SelectionFlag.Select,
-                )
+        if rows == {index.row() for index in selection.selectedIndexes()}:
+            return
+        # Publish the whole rectangle in one change, coalescing adjacent rows.
+        model = self.model()
+        ranges = QItemSelection()
+        for row in sorted(rows):
+            if row - 1 not in rows:
+                first = row
+            if row + 1 not in rows:
+                ranges.select(model.index(first, 0), model.index(row, 0))
+        selection.select(ranges, QItemSelectionModel.SelectionFlag.ClearAndSelect)
 
     def _rubber_band_candidate_rows(self, rectangle: QRect) -> range:
         model = self.model()
@@ -896,7 +953,12 @@ class ExplorerListView(QListView):
         enabled: bool,
         show_trail: bool,
         min_distance: int,
+        right_select: bool = False,
     ) -> None:
+        if right_select != self._right_select:
+            self.cancel_interaction()
+            self._right_select = right_select
+        enabled = enabled and not right_select
         policy = (bool(enabled), max(12, min(200, int(min_distance))))
         changed = policy != (self.browser_folder_gestures_enabled, self.mouse_gesture_min_distance)
         if changed:
@@ -939,11 +1001,21 @@ class ExplorerListView(QListView):
             BrowserPointerState.RUBBER_BAND_SELECTING,
         }
 
-    def cancel_interaction(self) -> bool:
-        """Cancel the current pointer/gesture sequence without changing app state."""
+    def cancel_interaction(self, *, restore_selection: bool = True) -> bool:
+        """Roll back a selection preview unless the listing is being replaced."""
 
         if not self.has_active_interaction():
             return False
+        press = self.pointer_controller.press
+        if self._right_pressed:
+            self._suppress_folder_gesture_context_menu = True
+        if (restore_selection and press is not None
+                and self.pointer_controller.state is BrowserPointerState.RUBBER_BAND_SELECTING):
+            self._select_band_rows(self._snapshot_rows(press.selection_snapshot))
+            self._selection_anchor_path = press.anchor_path
+            self.selectionModel().setCurrentIndex(
+                self._index_for_path(press.current_path), QItemSelectionModel.SelectionFlag.NoUpdate,
+            )
         self._cancel_folder_gesture()
         if self.pointer_controller.state is not BrowserPointerState.IDLE:
             self._hide_rubber_band()
@@ -961,6 +1033,7 @@ class ExplorerListView(QListView):
         return suppressed
 
     def _cancel_folder_gesture(self) -> None:
+        self._right_pressed = False
         changed = (
             self._folder_gesture_right_button_down
             or self._folder_gesture_recognizer.active

@@ -58,7 +58,6 @@ class BrowserPointerController:
     def shift_rubber_band(self) -> bool:
         return (
             self.press is not None
-            and self.press.path is None
             and bool(self.press.modifiers & Qt.KeyboardModifier.ShiftModifier)
         )
 
@@ -108,11 +107,10 @@ class BrowserPointerController:
         self.state = BrowserPointerState.FILE_DRAGGING
         return True
 
-    def begin_rubber_band(self) -> bool:
-        if (
-            self.state is not BrowserPointerState.PRESSED_ON_EMPTY
-            or not self.shift_rubber_band
-        ):
+    def begin_rubber_band(self, *, right_drag: bool = False) -> bool:
+        if self.state not in {BrowserPointerState.PRESSED_ON_ITEM, BrowserPointerState.PRESSED_ON_EMPTY}:
+            return False
+        if not right_drag and not self.shift_rubber_band:
             return False
         self.state = BrowserPointerState.RUBBER_BAND_SELECTING
         return True

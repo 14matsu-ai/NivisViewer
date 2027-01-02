@@ -467,7 +467,7 @@ TAB_SETTING_KEYS: dict[str, tuple[str, ...]] = {
     "archive": ("archive_backend_preference", "winrar_executable", "seven_zip_executable", "gimp_executable", "xcf_loading_enabled", "ai_loading_enabled", "svg_loading_enabled"),
     "mouse": (
         "mouse_gestures_enabled", "mouse_gesture_show_trail", "mouse_gesture_min_distance",
-        "mouse_gesture_bindings", "browser_folder_gestures_enabled", "browser_wheel_scroll_mode",
+        "mouse_gesture_bindings", "browser_folder_gestures_enabled", "browser_right_drag_selection", "browser_wheel_scroll_mode",
         "browser_wheel_scroll_custom_rows", "browser_wheel_scroll_fixed_pixels",
         "browser_wheel_scroll_viewport_percent", "mouse_back_button_action", "mouse_forward_button_action",
         "mouse_side_buttons_folder_navigation",
@@ -1503,6 +1503,7 @@ class SettingsDialog(QDialog):
         self._select_command(self.gesture_up_combo, bindings.get("U", ""))
         self._select_command(self.gesture_left_combo, bindings.get("L", ""))
         self._select_command(self.gesture_right_combo, bindings.get("R", ""))
+        self.browser_right_drag_selection.setChecked(False)
         self.browser_folder_gestures_checkbox.setChecked(bool(defaults["browser_folder_gestures_enabled"]))
         self._select_data(self.browser_wheel_scroll_mode_combo, defaults["browser_wheel_scroll_mode"])
         self.browser_wheel_scroll_custom_spin.setValue(int(defaults["browser_wheel_scroll_custom_rows"]))
@@ -3672,6 +3673,12 @@ class SettingsDialog(QDialog):
             browser_gesture_group,
         )
         browser_gesture_layout.addWidget(gesture_help_row(self.browser_folder_gestures_checkbox, browser_gesture_group, _CircularHelpButton))
+        self.browser_right_drag_selection = QCheckBox(tr('右ドラッグで範囲選択（両方オフで無効）'), browser_gesture_group)
+        browser_gesture_layout.addWidget(self.browser_right_drag_selection)
+        self.browser_right_drag_selection.toggled.connect(
+            lambda checked: checked and self.browser_folder_gestures_checkbox.setChecked(False))
+        self.browser_folder_gestures_checkbox.toggled.connect(
+            lambda checked: checked and self.browser_right_drag_selection.setChecked(False))
         browser_gesture_description = QLabel(
             tr('上：上の階層へ移動\u3000左：前のフォルダー\u3000右：次のフォルダー\u3000下：フォルダーを更新'),
             browser_gesture_group,
@@ -4237,6 +4244,7 @@ class SettingsDialog(QDialog):
         self.browser_folder_gestures_checkbox.setChecked(
             bool(self.config.get("browser_folder_gestures_enabled", True))
         )
+        self.browser_right_drag_selection.setChecked(bool(self.config.get("browser_right_drag_selection", False)))
         self.mouse_gesture_trail_checkbox.setChecked(
             bool(self.config.get("mouse_gesture_show_trail", True))
         )
@@ -4963,6 +4971,7 @@ class SettingsDialog(QDialog):
             "browser_wheel_scroll_fixed_pixels": self.browser_wheel_scroll_pixels_spin.value(),
             "browser_wheel_scroll_viewport_percent": self.browser_wheel_scroll_viewport_spin.value(),
             "mouse_gestures_enabled": self.mouse_gestures_checkbox.isChecked(),
+            "browser_right_drag_selection": self.browser_right_drag_selection.isChecked(),
             "browser_folder_gestures_enabled": (
                 self.browser_folder_gestures_checkbox.isChecked()
             ),

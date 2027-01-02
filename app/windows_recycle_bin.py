@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .i18n import tr
+from .recycle_feedback import shell_failure
 from .file_operation_identity import FileIdentity
 from .windows_file_operations import RecycleOnly
 
@@ -72,7 +73,7 @@ class WindowsRecycleBin:
             try:
                 identity = FileIdentity.from_stat(os.lstat(target))
             except OSError as exc:
-                return RecycleBinResult(False, error_code="shell_error", error_message=str(exc))
+                return RecycleBinResult(False, error_code="shell_error", error_message=shell_failure(exc))
             return self.recycle_confirmed(target, identity)
         operation = _SHFILEOPSTRUCTW()
         source_list = ctypes.create_unicode_buffer(f"{target}\0")
@@ -154,5 +155,5 @@ class WindowsRecycleBin:
                 error_message=tr('ごみ箱への移動がキャンセルされました'),
             )
         except OSError as exc:
-            return RecycleBinResult(False, error_code="shell_error", error_message=str(exc))
+            return RecycleBinResult(False, error_code="shell_error", error_message=shell_failure(exc))
         return RecycleBinResult(True)
